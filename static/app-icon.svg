@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
+  <title>RateMyPlate</title>
+  <desc>A clearly defined four-tine fork beside a bold letter P.</desc>
+  <rect width="180" height="180" fill="#1d3128" />
+  <g transform="translate(1 0)" fill="#f4efe2">
+    <rect x="35" y="33" width="8" height="34" rx="4" />
+    <rect x="47" y="33" width="8" height="34" rx="4" />
+    <rect x="59" y="33" width="8" height="34" rx="4" />
+    <rect x="71" y="33" width="8" height="34" rx="4" />
+    <path d="M33 62h48v5c0 13-7 23-17 29v48a7 7 0 0 1-14 0V96C40 90 33 80 33 67z" />
+    <path fill-rule="evenodd" d="M98 33h17c19 0 30 11 30 29s-11 30-30 30h-3v52a7 7 0 0 1-14 0V33zm14 13v32h4c10 0 16-6 16-16s-6-16-16-16h-4z" />
+  </g>
+</svg>

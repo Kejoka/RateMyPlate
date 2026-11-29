@@ -1,4 +1,4 @@
-const CACHE = 'ratemyplate-shell-v4';
+const CACHE = 'ratemyplate-shell-v5';
 const SHELL = ['/manifest.webmanifest', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {
