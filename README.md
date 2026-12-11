@@ -70,6 +70,17 @@ In the Worker runtime settings, add `APPWRITE_API_KEY` as a **secret**, using a 
 
 Production and local builds should use their matching project variables from `.env.production.example` and `.env.development.local`. Keep the local Appwrite project separate from the production Worker.
 
+### Scheduled Appwrite sign-in
+
+The production Worker checks its schedule daily at 03:17 UTC. It signs in to Appwrite every five or six days and immediately closes that session. The order of the five- and six-day gaps varies. The job does not create accounts or modify recipe data.
+
+Create a dedicated email/password user in the production Appwrite project, then add its credentials as Cloudflare Worker secrets:
+
+- `APPWRITE_LOGIN_EMAIL`
+- `APPWRITE_LOGIN_PASSWORD`
+
+The Appwrite endpoint and project ID for this job are set in `wrangler.jsonc`. Do not reuse a personal account or put these credentials in build variables. After deployment, successful sign-ins and HTTP failure codes appear in the Worker logs.
+
 ## Appwrite schema
 
 The development and production projects have the schema below. Add these attributes when provisioning another Appwrite project:

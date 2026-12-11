@@ -1,12 +1,19 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "ratemyplate",
-  "main": ".svelte-kit/cloudflare/_worker.js",
+  "main": "worker.js",
   "compatibility_date": "2026-11-26",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {
     "directory": ".svelte-kit/cloudflare",
     "binding": "ASSETS"
+  },
+  "vars": {
+    "APPWRITE_LOGIN_ENDPOINT": "https://fra.cloud.appwrite.io/v1",
+    "APPWRITE_LOGIN_PROJECT_ID": "6b07061f0034777d305d"
+  },
+  "triggers": {
+    "crons": ["17 3 * * *"]
   },
   "observability": {
     "enabled": true

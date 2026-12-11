@@ -1,0 +1,9 @@
+{
+  // SvelteKit generates the HTTP handler here. The deployed Worker wraps it.
+  "name": "ratemyplate",
+  "main": ".svelte-kit/cloudflare/_worker.js",
+  "assets": {
+    "directory": ".svelte-kit/cloudflare",
+    "binding": "ASSETS"
+  }
+}
