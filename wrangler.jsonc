@@ -3,7 +3,7 @@
   "name": "ratemyplate",
   "main": "worker.js",
   "compatibility_date": "2026-11-26",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "assets": {
     "directory": ".svelte-kit/cloudflare",
     "binding": "ASSETS"
@@ -15,6 +15,16 @@
   "triggers": {
     "crons": ["17 3 * * *"]
   },
+  "ai": {
+    "binding": "AI"
+  },
+  "ratelimits": [
+    {
+      "name": "RECIPE_IMPORT_RATE_LIMIT",
+      "namespace_id": "402061",
+      "simple": { "limit": 4, "period": 60 }
+    }
+  ],
   "observability": {
     "enabled": true
   }

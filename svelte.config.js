@@ -3,7 +3,10 @@ import adapter from '@sveltejs/adapter-cloudflare';
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
   kit: {
-    adapter: adapter({ config: './wrangler.sveltekit.jsonc' }),
+    adapter: adapter({
+      config: './wrangler.sveltekit.jsonc',
+      platformProxy: { remoteBindings: false }
+    }),
     alias: {
       $lib: './src/lib'
     }

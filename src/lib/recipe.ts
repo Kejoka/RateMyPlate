@@ -1,4 +1,4 @@
-import type { RecipeIngredient, RecipeUnitSystem, StructuredRecipe } from './types';
+import { foodCategories, type RecipeIngredient, type RecipeUnitSystem, type StructuredRecipe } from './types';
 import { translateIngredientUnit, type Language } from './i18n';
 
 const recipeId = () => `recipe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -11,7 +11,10 @@ export function parseRecipe(value?: string) {
   try {
     const parsed = JSON.parse(value) as StructuredRecipe;
     if (parsed.version !== 1 || !Array.isArray(parsed.ingredients) || !Array.isArray(parsed.steps)) return null;
-    return parsed;
+    return {
+      ...parsed,
+      foodCategory: foodCategories.find((category) => category === parsed.foodCategory)
+    };
   } catch { return null; }
 }
 
@@ -34,6 +37,7 @@ const conversions: Record<string, { metric: [string, number]; imperial: [string,
 export function formatIngredient(ingredient: RecipeIngredient, basePortions: number, portions: number, system: RecipeUnitSystem, language: Language = 'en') {
   const scaled = ingredient.amount * portions / Math.max(1, basePortions);
   const unit = ingredient.unit.trim();
+  if (ingredient.amount === 0) return [ingredient.name, unit].filter(Boolean).join(' ');
   const conversion = conversions[unit.toLowerCase()];
   const [unitKey, factor] = conversion?.[system] ?? [unit, 1];
   const amount = scaled * factor;

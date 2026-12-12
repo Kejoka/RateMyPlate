@@ -81,6 +81,23 @@ Create a dedicated email/password user in the production Appwrite project, then 
 
 The Appwrite endpoint and project ID for this job are set in `wrangler.jsonc`. Do not reuse a personal account or put these credentials in build variables. After deployment, successful sign-ins and HTTP failure codes appear in the Worker logs.
 
+### AI recipe import
+
+Signed-in users can open **Add a recipe → AI recipe import** and choose **From text** or **From a link**. Link import reads structured recipe data or visible text on public recipe pages. For Instagram and TikTok it uses public descriptions and any published caption tracks it can retrieve. The original link is saved as the recipe source. The import defaults to the app language, with English, German, and the original language available.
+
+The app keeps the draft available while users browse. Users can request changes in plain language or choose **Veganize**, then review the result before filling the editor and saving. The **Veganize** button on a saved recipe opens a new draft for recipes with ingredients or steps.
+
+The server tries the configured providers in this order:
+
+1. **OpenRouter**, `google/gemma-4-26b-a4b-it:free`. Set the Worker secret `OPENROUTER_API_KEY`. The app requests JSON and caps prompt, completion, and request prices at zero. OpenRouter documents 50 free requests per day on an account without purchased credits.
+2. **Cloudflare Workers AI**, `@cf/google/gemma-4-26b-a4b-it`. The `AI` binding is configured. Set `RECIPE_IMPORT_WORKERS_AI_FREE=true` only after confirming the deployed Worker is on **Workers Free**, where the 10,000-Neuron daily allocation is a hard stop. Leave the switch off on Workers Paid, where overage can be billed.
+3. **OpenRouter**, `meta/muse-ember-1.1:free`, restricted to Meta's endpoint. It uses the same OpenRouter key, zero-price limits, and data-collection filter as Gemma. When OpenRouter reports an account-wide free-tier limit, the app goes to the next service instead of trying another OpenRouter model.
+4. **Google AI Studio**, `gemma-4-26b-a4b-it` through the Gemini API. Set the Worker secret `GOOGLE_AI_STUDIO_API_KEY` from a free-tier project. Google lists this Gemma model's input and output as free with no paid tier. A temporary 503 can trigger one short retry. Google's free-service data handling terms may apply to imported recipe text.
+
+Set API keys as Worker secrets or in an ignored local `.env.development.local` file for development. The parser advances to the next configured provider when a request fails, a provider exhausts its quota, or the result does not validate. If none can import the recipe, manual entry remains available.
+
+Provider references: [OpenRouter Gemma](https://openrouter.ai/google/gemma-4-26b-a4b-it:free), [OpenRouter Meta](https://openrouter.ai/meta/muse-ember-1.1:free), [OpenRouter free limits](https://openrouter.ai/collections/free-models), [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/), [Google AI Studio pricing](https://aistudio.google.com/docs/pricing#gemma-4).
+
 ## Appwrite schema
 
 The development and production projects have the schema below. Add these attributes when provisioning another Appwrite project:

@@ -31,9 +31,23 @@ export type CircleMember = {
 
 export type DietaryTag = 'vegetarian' | 'vegan';
 
+export const foodCategories = [
+  'breakfast', 'brunch', 'lunch', 'dinner', 'starter', 'main', 'side',
+  'soup', 'salad', 'dessert', 'snack', 'baking', 'sauce', 'drink', 'other'
+] as const;
+export type FoodCategory = typeof foodCategories[number];
+
 export type RecipeUnitSystem = 'metric' | 'imperial';
 export type RecipeIngredient = { id: string; name: string; amount: number; unit: string; category: string };
-export type StructuredRecipe = { version: 1; portions: number; source?: string; categories: string[]; ingredients: RecipeIngredient[]; steps: { id: string; instructions: string }[] };
+export type StructuredRecipe = {
+  version: 1;
+  portions: number;
+  source?: string;
+  foodCategory?: FoodCategory;
+  categories: string[];
+  ingredients: RecipeIngredient[];
+  steps: { id: string; instructions: string }[];
+};
 
 export type UserProfile = {
   id: string;

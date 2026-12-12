@@ -15,6 +15,7 @@
     Flame,
     Heart,
     ImagePlus,
+    Leaf,
     LayoutDashboard,
     LogOut,
     Menu,
@@ -32,6 +33,7 @@
     X,
   } from "lucide-svelte";
   import {
+    account,
     appEnvironment,
     appwriteConfigured,
     circlesConfigured,
@@ -66,7 +68,19 @@
   } from "$lib/appwrite";
   import { compressImageToJpeg } from "$lib/image";
   import MealImage from "$lib/MealImage.svelte";
+  import {
+    isRecipeImportLanguage,
+    recipeImportMaxLength,
+    recipeImportUrlMaxLength,
+    recipeRevisionInput,
+    recipeRevisionInstructionMaxLength,
+    type ImportedRecipe,
+    type ImportedRecipePhoto,
+    type RecipeImportLanguage,
+    type RecipeImportSource,
+  } from "$lib/recipe-import";
   import { translate, translateErrorMessage, type Language } from "$lib/i18n";
+  import { foodCategories } from "$lib/types";
   import type {
     AppNotification,
     Circle,
@@ -75,6 +89,7 @@
     Meal,
     NewMeal,
     Rating,
+    StructuredRecipe,
     UserProfile,
   } from "$lib/types";
   import {
@@ -291,6 +306,43 @@
   let selectedMeal = $state<Meal | null>(null);
   let showAddModal = $state(false);
   let editingMeal = $state<Meal | null>(null);
+  type RecipeImport =
+    | { kind: "idle" }
+    | { kind: "running"; source: RecipeImportSource }
+    | { kind: "ready"; parsed: ImportedRecipe; veganized: boolean; revised: boolean; errorKey?: string }
+    | { kind: "review"; reviewPortions: boolean; errorKey?: string }
+    | { kind: "failed"; errorKey: string };
+  let recipeImport = $state<RecipeImport>({ kind: "idle" });
+  let recipeImportOpen = $state(false);
+  let recipeImportSource = $state<"text" | "url">("text");
+  let recipeImportText = $state("");
+  let recipeImportUrl = $state("");
+  let recipeRevisionText = $state("");
+  let recipeImportLanguage = $state<RecipeImportLanguage | null>(null);
+  let lastImportedRecipeName = "";
+  let lastImportedDietaryTag: DietaryTag | undefined;
+  let importController: AbortController | undefined;
+  let parkedRecipeDraft: {
+    meal: NewMeal;
+    image?: File;
+    preview: string;
+    imageFromImport: boolean;
+    category: string;
+  } | undefined;
+  const recipeImportInput = $derived((recipeImportSource === "url" ? recipeImportUrl : recipeImportText).trim());
+  const hasImportDraft = $derived(recipeImport.kind !== "idle" || Boolean(recipeImportText.trim() || recipeImportUrl.trim()));
+  const recipeImportStatus = $derived(
+    recipeImport.kind === "running" ? (
+      recipeImport.source === "url" ? "recipeImportReadingUrl" :
+      recipeImport.source === "revise" ? "recipeRevisionInProgress" :
+      recipeImport.source === "veganize" ? "recipeVeganizeInProgress" : "recipeImportInProgress"
+    ) :
+    recipeImport.kind === "ready" ? recipeImport.errorKey ?? (
+      recipeImport.veganized ? "recipeVeganizeReady" : recipeImport.revised ? "recipeRevisionReady" : "recipeImportReady"
+    ) :
+    recipeImport.kind === "review" ? recipeImport.errorKey ?? "recipeImportReview" :
+    recipeImport.kind === "failed" ? recipeImport.errorKey : "",
+  );
   let showCircleModal = $state(false);
   let editingCircle = $state<Circle | null>(null);
   let circleMembers = $state<CircleMember[]>([]);
@@ -310,6 +362,7 @@
   let reviewDraft = $state("");
   let imageFile = $state<File | undefined>();
   let imagePreview = $state("");
+  let imageFromImport = $state(false);
   let imageProcessing = $state(false);
   let mealBusy = $state(false);
   let imageSelectionId = 0;
@@ -363,6 +416,7 @@
     { id: "top" as const, key: "topRated", icon: Trophy },
   ];
 
+  const selectableFoodCategories = foodCategories.filter((category) => category !== "brunch");
   const dietaryTagOptions: { value: DietaryTag; key: string }[] = [
     { value: "vegetarian", key: "dietaryVegetarian" },
     { value: "vegan", key: "dietaryVegan" },
@@ -437,6 +491,7 @@
     };
     imageFile = undefined;
     imagePreview = meal.image;
+    imageFromImport = false;
     showMealMenu = false;
     showAddModal = true;
   }
@@ -484,9 +539,8 @@
     showFilterMenu = false;
     showMobileNav = false;
     showMobileSearch = false;
-    showAddModal = false;
+    closeRecipeEditor();
     showCircleModal = false;
-    editingMeal = null;
   }
 
   const groups = $derived.by(() => {
@@ -733,6 +787,16 @@
         ? translateErrorMessage(language, error.message)
         : null;
     return message || fallback || t("unexpectedError");
+  }
+
+  function recipeSourceUrl(source?: string) {
+    if (!source) return null;
+    try {
+      const url = new URL(source.trim());
+      return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+    } catch {
+      return null;
+    }
   }
 
   function recipeCategoryLabel(category: string) {
@@ -997,6 +1061,9 @@
       await logoutCurrentUser();
     } finally {
       currentUser = null;
+      clearRecipeImport();
+      showAddModal = false;
+      editingMeal = null;
       await setProfileImage();
       permissionMigrationUserId = "";
       meals = appwriteConfigured ? [] : seedMeals;
@@ -1117,6 +1184,7 @@
     imageSelectionId += 1;
     imageFile = undefined;
     imagePreview = "";
+    imageFromImport = false;
     imageProcessing = false;
     recipeCategoryDraft = "";
   }
@@ -1177,8 +1245,176 @@
   function openAddModal() {
     closeOverlaysForModal();
     editingMeal = null;
-    resetForm();
+    if (parkedRecipeDraft) {
+      newMeal = parkedRecipeDraft.meal;
+      imageFile = parkedRecipeDraft.image;
+      imagePreview = parkedRecipeDraft.preview;
+      imageFromImport = parkedRecipeDraft.imageFromImport;
+      recipeCategoryDraft = parkedRecipeDraft.category;
+      parkedRecipeDraft = undefined;
+    } else {
+      resetForm();
+    }
+    recipeImportOpen = hasImportDraft;
     showAddModal = true;
+  }
+
+  function closeRecipeEditor() {
+    if (!showAddModal || mealBusy) return;
+    if (!editingMeal && hasImportDraft) {
+      if (imageProcessing) return;
+      parkedRecipeDraft = {
+        meal: $state.snapshot(newMeal),
+        image: imageFile,
+        preview: imagePreview,
+        imageFromImport,
+        category: recipeCategoryDraft,
+      };
+    }
+    showAddModal = false;
+    editingMeal = null;
+  }
+
+  function clearRecipeImport() {
+    importController?.abort();
+    importController = undefined;
+    recipeImport = { kind: "idle" };
+    recipeImportSource = "text";
+    recipeImportText = "";
+    recipeImportUrl = "";
+    recipeRevisionText = "";
+    recipeImportLanguage = null;
+    lastImportedRecipeName = "";
+    lastImportedDietaryTag = undefined;
+    parkedRecipeDraft = undefined;
+  }
+
+  function invalidateParsedRecipe() {
+    if (recipeImport.kind === "ready" || recipeImport.kind === "failed") {
+      recipeImport = { kind: "idle" };
+    }
+  }
+
+  function setRecipeImportSource(source: "text" | "url") {
+    if (source === recipeImportSource || recipeImport.kind === "running") return;
+    recipeImportSource = source;
+    invalidateParsedRecipe();
+  }
+
+  function readRecipeImport() {
+    const outputLanguage = recipeImportLanguage ?? language;
+    recipeImportLanguage = outputLanguage;
+    void runRecipeImport(recipeImportSource, recipeImportInput, outputLanguage);
+  }
+
+  async function runRecipeImport(source: RecipeImportSource, input: string, outputLanguage: RecipeImportLanguage, originalSource?: string) {
+    if (!currentUser || editingMeal || mealBusy || recipeImport.kind === "running" || !input) return;
+    const previous = recipeImport.kind === "ready" || recipeImport.kind === "review" ? recipeImport : undefined;
+    const revising = source === "revise" || source === "veganize";
+    const restoreDraft = (errorKey: string) => {
+      recipeImport = revising && previous ? { ...previous, errorKey } : { kind: "failed", errorKey };
+    };
+    const controller = new AbortController();
+    importController = controller;
+    recipeImport = { kind: "running", source };
+    try {
+      const { jwt } = await account.createJWT();
+      const response = await fetch(`/api/recipe-import?language=${outputLanguage}&source=${source}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "text/plain;charset=UTF-8" },
+        body: input,
+        signal: controller.signal,
+      });
+      if (importController !== controller) return;
+      if (!response.ok) {
+        const errorKeys: Partial<Record<number, string>> = {
+          401: "signInRequired",
+          413: source === "url" ? "recipeImportInvalidUrl" : revising ? "recipeRevisionTooLong" : "recipeImportTooLong",
+          429: "recipeImportTryLater",
+        };
+        const failure = await response.json().catch(() => null);
+        if (importController !== controller) return;
+        const importErrors: Partial<Record<string, string>> = {
+          invalidUrl: "recipeImportInvalidUrl",
+          urlUnreadable: "recipeImportUrlUnreadable",
+          urlRecipeMissing: "recipeImportUrlMissing",
+          invalidRevision: "recipeRevisionFailed",
+          parseFailed: revising ? "recipeRevisionFailed" : source === "url" ? "recipeImportUrlFailed" : "recipeImportFailed",
+        };
+        restoreDraft(errorKeys[response.status] ?? importErrors[failure?.error] ?? "recipeImportUnavailable");
+        return;
+      }
+      const parsed = await response.json() as ImportedRecipe;
+      if (importController !== controller) return;
+      if (originalSource !== undefined) parsed.recipeData.source = originalSource;
+      if (source === "revise" && previous?.kind === "ready") parsed.photo = previous.parsed.photo;
+      recipeRevisionText = "";
+      recipeImport = { kind: "ready", parsed, veganized: source === "veganize", revised: revising };
+    } catch {
+      if (importController === controller) restoreDraft("recipeImportUnavailable");
+    } finally {
+      if (importController === controller) importController = undefined;
+    }
+  }
+
+  function reviseRecipeDraft(source: "revise" | "veganize") {
+    const changes = source === "revise" ? recipeRevisionText.trim() : "";
+    if (source === "revise" && !changes) return;
+    const draft = recipeImport.kind === "ready" ? recipeImport.parsed
+      : recipeImport.kind === "review" ? { name: newMeal.name, recipeData: newMeal.recipeData, reviewPortions: false }
+      : null;
+    if (!draft) return;
+    const { recipeData, reviewPortions } = draft;
+    const name = newMeal.name || draft.name;
+    void runRecipeImport(source, recipeRevisionInput(name, recipeData, changes, reviewPortions), "original", recipeData.source ?? "");
+  }
+
+  function recipeForVeganizing(recipe: StructuredRecipe | null, text?: string) {
+    if (recipe?.ingredients.some((item) => item.name.trim()) || recipe?.steps.some((step) => step.instructions.trim())) return recipe;
+    const instructions = text?.trim();
+    if (!instructions || recipeSourceUrl(instructions)) return null;
+    const draft = emptyRecipe();
+    draft.steps[0].instructions = instructions;
+    return draft;
+  }
+
+  function veganizeMeal(meal: Meal, recipe: StructuredRecipe) {
+    if (!currentUser || showAddModal || hasImportDraft) return;
+    openAddModal();
+    newMeal.name = meal.name;
+    newMeal.recipeData = recipe;
+    lastImportedRecipeName = meal.name;
+    newMeal.circle = "";
+    recipeImport = { kind: "review", reviewPortions: false };
+    recipeImportOpen = true;
+    reviseRecipeDraft("veganize");
+  }
+
+  function useParsedRecipe() {
+    if (recipeImport.kind !== "ready" || editingMeal) return;
+    const { parsed, veganized, revised } = recipeImport;
+    const existing = newMeal.recipeData;
+    if (parsed.name && (revised || !newMeal.name || newMeal.name === lastImportedRecipeName)) {
+      newMeal.name = parsed.name;
+      lastImportedRecipeName = parsed.name;
+    }
+    newMeal.recipeData = {
+      ...parsed.recipeData,
+      source: parsed.recipeData.source || existing.source,
+      foodCategory: existing.foodCategory ?? parsed.recipeData.foodCategory,
+      portions: parsed.reviewPortions ? existing.portions || parsed.recipeData.portions : parsed.recipeData.portions,
+      steps: parsed.recipeData.steps.length
+        ? parsed.recipeData.steps : [{ id: createRecipeId(), instructions: "" }],
+    };
+    const dietaryTags = newMeal.dietaryTags.filter((tag) => tag !== lastImportedDietaryTag);
+    lastImportedDietaryTag = parsed.dietaryTag && !dietaryTags.includes(parsed.dietaryTag) ? parsed.dietaryTag : undefined;
+    newMeal.dietaryTags = lastImportedDietaryTag ? [...dietaryTags, lastImportedDietaryTag] : dietaryTags;
+    if (!imageProcessing && (imageFromImport || (!imageFile && !imagePreview))) {
+      if (parsed.photo) addImportedPhoto(parsed.photo);
+      else if (imageFromImport && (!revised || veganized)) removeImportedPhoto();
+    }
+    recipeCategoryDraft = "";
+    recipeImport = { kind: "review", reviewPortions: parsed.reviewPortions };
   }
 
   function closeOverlaysForModal() {
@@ -1190,9 +1426,28 @@
   }
 
   function toggleDietaryTag(tag: DietaryTag) {
+    if (tag === lastImportedDietaryTag) lastImportedDietaryTag = undefined;
     newMeal.dietaryTags = newMeal.dietaryTags.includes(tag)
       ? newMeal.dietaryTags.filter((item) => item !== tag)
       : [...newMeal.dietaryTags, tag];
+  }
+
+  function importedPhotoUrl(photo: ImportedRecipePhoto) {
+    return `data:${photo.mimeType};base64,${photo.data}`;
+  }
+
+  function addImportedPhoto(photo: ImportedRecipePhoto) {
+    const extension = photo.mimeType === "image/jpeg" ? "jpg" : photo.mimeType.split("/")[1];
+    const bytes = Uint8Array.from(atob(photo.data), (character) => character.charCodeAt(0));
+    imageFile = new File([bytes], `recipe-photo.${extension}`, { type: photo.mimeType });
+    imagePreview = importedPhotoUrl(photo);
+    imageFromImport = true;
+  }
+
+  function removeImportedPhoto() {
+    imageFile = undefined;
+    imagePreview = "";
+    imageFromImport = false;
   }
 
   async function handleImageUpload(event: Event) {
@@ -1200,6 +1455,7 @@
     const file = input.files?.[0];
     if (!file) return;
     const selectionId = ++imageSelectionId;
+    imageFromImport = false;
     imageProcessing = true;
     const reader = new FileReader();
     reader.onload = () => {
@@ -1220,7 +1476,7 @@
   }
 
   async function saveMeal() {
-    if (mealBusy || imageProcessing || !newMeal.name.trim()) return;
+    if (mealBusy || imageProcessing || (!editingMeal && recipeImport.kind === "running") || !newMeal.name.trim()) return;
     if (editingMeal && !canManageMeal(editingMeal)) {
       toast(t("cannotEditMeal"));
       return;
@@ -1352,6 +1608,7 @@
           meals = [localMeal, ...meals];
           selectedMeal = localMeal;
           syncRecipePortionView(localMeal);
+          clearRecipeImport();
           showAddModal = false;
           activeView = "meals";
           toast(`${t("savedLocally")}: ${errorMessage(error, "")}`);
@@ -1377,6 +1634,7 @@
       meals = [meal, ...meals.filter((existing) => existing.id !== meal.id)];
       selectedMeal = meal;
       syncRecipePortionView(meal);
+      clearRecipeImport();
       showAddModal = false;
       activeView = "meals";
       toast(t("mealAdded"));
@@ -2048,6 +2306,19 @@
           >
         </section>
 
+        {#if hasImportDraft && !showAddModal}
+          <div class="recipe-import-banner">
+            <div role="status">
+              <strong>{t("recipeImportTitle")}</strong>
+              <p>{t(recipeImportStatus || "recipeImportDraft")}</p>
+            </div>
+            <button type="button" class="quiet-button" onclick={openAddModal}>
+              {t(recipeImport.kind === "ready" ? "recipeImportReviewAction" : "recipeImportResume")}
+              <ArrowUpRight size={15} />
+            </button>
+          </div>
+        {/if}
+
         {#if activeView === "overview"}
           {#if dataBusy}<div class="data-loading">
               <div class="status-pulse"></div>
@@ -2439,6 +2710,10 @@
 
     {#if selectedMeal}
       {@const recipeView = parseRecipe(selectedMeal.recipe)}
+      {@const recipeUrl = recipeSourceUrl(recipeView?.source)}
+      {@const recipeText = recipeView ? (recipeUrl ? "" : recipeView.source) : selectedMeal.recipe}
+      {@const veganizeBase = currentUser && !selectedMeal.dietaryTags?.includes("vegan") ? recipeForVeganizing(recipeView, recipeText) : null}
+
       <aside class="detail-drawer" aria-label={t("mealDetails")}>
         <div class="drawer-image">
           <MealImage src={selectedMeal.image} alt={selectedMeal.name} eager />
@@ -2492,9 +2767,18 @@
             >
           </div>
           <p class="drawer-note">{mealNote(selectedMeal.note)}</p>
-          {#if selectedMeal.recipe && !recipeView}<div class="recipe-chip">
-              <BookOpen size={16} /><span>{selectedMeal.recipe}</span>
+          {#if recipeText}<div class="recipe-chip">
+              <BookOpen size={16} /><span>{recipeText}</span>
             </div>{/if}
+          {#if veganizeBase}
+            <button
+              type="button"
+              class="quiet-button recipe-veganize-button"
+              disabled={hasImportDraft}
+              onclick={() => selectedMeal && veganizeMeal(selectedMeal, veganizeBase)}
+            ><Leaf size={15} /> {t("recipeVeganize")}</button>
+            {#if hasImportDraft}<p class="recipe-veganize-hint">{t("recipeVeganizeDraftBusy")}</p>{/if}
+          {/if}
           {#if recipeView}
             <section class="recipe-viewer">
               <div class="recipe-viewer-head">
@@ -2521,9 +2805,9 @@
                   >{t("imperial")}</button
                 >
               </div>
-              {#if recipeView.source}<a
+              {#if recipeUrl}<a
                   class="recipe-source"
-                  href={recipeView.source}
+                  href={recipeUrl}
                   target="_blank"
                   rel="noreferrer">{t("openRecipeSource")}</a
                 >{/if}
@@ -2566,9 +2850,12 @@
               </div>
             </section>
           {/if}
-          {#if selectedMeal.dietaryTags?.length}
-            <div class="meal-dietary-tags" aria-label={t("dietaryTags")}>
-              {#each selectedMeal.dietaryTags as tag}
+          {#if recipeView?.foodCategory || selectedMeal.dietaryTags?.length}
+            <div class="meal-dietary-tags">
+              {#if recipeView?.foodCategory}
+                <span class="dietary-tag">{t(`foodCategory_${recipeView.foodCategory}`)}</span>
+              {/if}
+              {#each selectedMeal.dietaryTags ?? [] as tag}
                 {@const option = dietaryTagOptions.find(
                   (item) => item.value === tag,
                 )}
@@ -2870,7 +3157,7 @@
         class="modal-backdrop"
         role="presentation"
         onclick={(event) =>
-          event.target === event.currentTarget && (showAddModal = false)}
+          event.target === event.currentTarget && closeRecipeEditor()}
         transition:fade={{ duration: 170 }}
       >
         <dialog
@@ -2894,10 +3181,8 @@
             <button
               class="drawer-close light"
               aria-label={t("closeDialog")}
-              onclick={() => {
-                showAddModal = false;
-                editingMeal = null;
-              }}><X size={18} /></button
+              disabled={mealBusy || (!editingMeal && hasImportDraft && imageProcessing)}
+              onclick={closeRecipeEditor}><X size={18} /></button
             >
           </div>
           <form
@@ -2906,6 +3191,129 @@
               saveMeal();
             }}
           >
+            {#if !editingMeal && currentUser}
+              <details class="recipe-import-panel" bind:open={recipeImportOpen}>
+                <summary><Sparkles size={16} /> {t("recipeImportTitle")}</summary>
+                <div class="recipe-import-body">
+                  <div class="recipe-unit-toggle recipe-import-methods" role="group" aria-label={t("recipeImportTitle")}>
+                    <button type="button" class:active={recipeImportSource === "text"} aria-pressed={recipeImportSource === "text"}
+                      disabled={recipeImport.kind === "running"} onclick={() => setRecipeImportSource("text")}>{t("recipeImportFromText")}</button>
+                    <button type="button" class:active={recipeImportSource === "url"} aria-pressed={recipeImportSource === "url"}
+                      disabled={recipeImport.kind === "running"} onclick={() => setRecipeImportSource("url")}>{t("recipeImportFromUrl")}</button>
+                  </div>
+                  {#if recipeImportSource === "url"}
+                    <label class="field">
+                      <span>{t("recipeImportUrl")}</span>
+                      <input
+                        type="text" inputmode="url" autocomplete="url" autocapitalize="none" spellcheck="false"
+                        maxlength={recipeImportUrlMaxLength}
+                        placeholder="https://…"
+                        bind:value={recipeImportUrl}
+                        oninput={invalidateParsedRecipe}
+                        onkeydown={(event) => {
+                          if (event.key !== "Enter") return;
+                          event.preventDefault();
+                          readRecipeImport();
+                        }}
+                        disabled={recipeImport.kind === "running"}
+                      />
+                    </label>
+                    <p>{t("recipeImportUrlHelp")}</p>
+                  {:else}
+                    <label class="field">
+                      <span>{t("recipeImportText")}</span>
+                      <textarea
+                        rows="5"
+                        maxlength={recipeImportMaxLength}
+                        placeholder={t("recipeImportPlaceholder")}
+                        bind:value={recipeImportText}
+                        oninput={invalidateParsedRecipe}
+                        disabled={recipeImport.kind === "running"}
+                      ></textarea>
+                    </label>
+                  {/if}
+                  <label class="field">
+                    <span>{t("recipeImportOutputLanguage")}</span>
+                    <div class="select-wrap">
+                      <select
+                        value={recipeImportLanguage ?? language}
+                        disabled={recipeImport.kind === "running"}
+                        onchange={(event) => {
+                          const selected = event.currentTarget.value;
+                          if (!isRecipeImportLanguage(selected)) return;
+                          recipeImportLanguage = selected;
+                          invalidateParsedRecipe();
+                        }}
+                      >
+                        <option value="en" lang="en">English</option>
+                        <option value="de" lang="de">Deutsch</option>
+                        <option value="original">{t("recipeImportOriginalLanguage")}</option>
+                      </select>
+                      <ChevronDown size={15} />
+                    </div>
+                  </label>
+                  <p>{t("recipeImportPrivacy")}</p>
+                  {#if recipeImportStatus}
+                    <div class="recipe-import-status" role="status">
+                      <strong>{t(recipeImportStatus)}</strong>
+                      {#if recipeImport.kind === "running"}
+                        <p>{t("recipeImportBackground")}</p>
+                      {:else if recipeImport.kind === "ready"}
+                        {#if recipeImport.parsed.name}<p>{recipeImport.parsed.name}</p>{/if}
+                        {#if recipeImport.parsed.photo}
+                          <img class="recipe-import-photo" src={importedPhotoUrl(recipeImport.parsed.photo)} alt={recipeImport.parsed.name || t("recipeImportPhoto")} />
+                        {/if}
+                        {#if recipeImport.veganized}<p>{t("recipeVeganizeReview")}</p>{/if}
+                        <p>{t("recipeImportReplace")}</p>
+                      {:else if recipeImport.kind === "review" && recipeImport.reviewPortions}
+                        <p>{t("recipeImportCheckPortions")}</p>
+                      {/if}
+                    </div>
+                  {/if}
+                  <div class="recipe-import-actions">
+                    {#if recipeImport.kind === "ready"}
+                      <button type="button" class="primary-button" onclick={useParsedRecipe}>
+                        {t("recipeImportFill")} <Check size={15} />
+                      </button>
+                    {:else if recipeImport.kind !== "running"}
+                      <button
+                        type="button"
+                        class="primary-button"
+                        disabled={!recipeImportInput || mealBusy}
+                        onclick={readRecipeImport}
+                      >{t(recipeImportSource === "url" ? "recipeImportReadUrl" : "recipeImportParse")} <Sparkles size={15} /></button>
+                    {/if}
+                    {#if hasImportDraft}
+                      <button type="button" class="quiet-button" disabled={imageProcessing || mealBusy} onclick={closeRecipeEditor}>
+                        {t("recipeImportLeave")}
+                      </button>
+                    {/if}
+                    {#if hasImportDraft && recipeImport.kind !== "running"}
+                      <button type="button" class="quiet-button" disabled={mealBusy} onclick={clearRecipeImport}>
+                        {t("recipeImportClear")}
+                      </button>
+                    {/if}
+                  </div>
+                  {#if recipeImport.kind === "ready" || recipeImport.kind === "review"}
+                    <div class="recipe-import-revision">
+                      <label class="field">
+                        <span>{t("recipeRevisionLabel")}</span>
+                        <textarea rows="2" maxlength={recipeRevisionInstructionMaxLength}
+                          placeholder={t("recipeRevisionPlaceholder")} bind:value={recipeRevisionText}></textarea>
+                      </label>
+                      <div class="recipe-import-actions">
+                        <button type="button" class="quiet-button" disabled={!recipeRevisionText.trim() || mealBusy}
+                          onclick={() => reviseRecipeDraft("revise")}><Sparkles size={15} /> {t("recipeRevisionApply")}</button>
+                        {#if !newMeal.dietaryTags.includes("vegan") && (recipeImport.kind !== "ready" || (!recipeImport.veganized && recipeImport.parsed.dietaryTag !== "vegan"))}
+                          <button type="button" class="quiet-button" disabled={mealBusy}
+                            onclick={() => reviseRecipeDraft("veganize")}><Leaf size={15} /> {t("recipeVeganize")}</button>
+                        {/if}
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              </details>
+            {/if}
             <div class="form-grid">
               <label class="field full"
                 ><span>{t("dishName")} <i>*</i></span><input
@@ -2914,6 +3322,21 @@
                   bind:value={newMeal.name}
                 /></label
               >
+              <label class="field full">
+                <span>{t("foodCategory")}</span>
+                <div class="select-wrap">
+                  <select bind:value={newMeal.recipeData.foodCategory}>
+                    <option value={undefined}>{t("noFoodCategory")}</option>
+                    {#if newMeal.recipeData.foodCategory === "brunch"}
+                      <option value="brunch" disabled>{t("foodCategory_brunch")}</option>
+                    {/if}
+                    {#each selectableFoodCategories as category (category)}
+                      <option value={category}>{t(`foodCategory_${category}`)}</option>
+                    {/each}
+                  </select>
+                  <ChevronDown size={15} />
+                </div>
+              </label>
               <label class="field"
                 ><span>{t("date")}</span>
                 <div class="input-with-icon">
@@ -3136,6 +3559,11 @@
                 <Upload size={17} class="upload-arrow" />
               </label>
             </div>
+            {#if imageFromImport}
+              <button type="button" class="quiet-button imported-photo-remove" disabled={mealBusy} onclick={removeImportedPhoto}>
+                {t("recipeImportRemovePhoto")}
+              </button>
+            {/if}
             <div class="modal-footer">
               <span class="privacy-note"
                 ><CircleUserRound size={15} />
@@ -3145,7 +3573,7 @@
               ><button
                 type="submit"
                 class="primary-button"
-                disabled={mealBusy || imageProcessing || !newMeal.name.trim()}
+                disabled={mealBusy || imageProcessing || (!editingMeal && recipeImport.kind === "running") || !newMeal.name.trim()}
                 aria-busy={mealBusy || imageProcessing}
                 >{#if mealBusy}{t("savingMeal")}{:else if imageProcessing}{t(
                     "optimizingImage",
@@ -5448,6 +5876,112 @@
     color: #f1b98e;
     font-size: 9px;
   }
+  .recipe-import-banner,
+  .recipe-import-panel {
+    border: 1px solid #d5e5d7;
+    border-radius: 12px;
+    color: #355446;
+    background: #edf5ee;
+    font-size: 13px;
+  }
+  .recipe-import-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 20px;
+    padding: 14px;
+  }
+  .recipe-import-panel {
+    margin-top: 16px;
+  }
+  .recipe-import-panel summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .recipe-import-panel summary::after {
+    content: "+";
+    margin-inline-start: auto;
+  }
+  .recipe-import-panel[open] summary::after {
+    content: "−";
+  }
+  .recipe-import-panel summary::-webkit-details-marker {
+    display: none;
+  }
+  .recipe-import-body {
+    display: grid;
+    gap: 10px;
+    padding: 0 14px 14px;
+  }
+  .recipe-import-body textarea {
+    min-height: 115px;
+    font-size: 16px;
+  }
+  .recipe-unit-toggle.recipe-import-methods {
+    margin-top: 0;
+  }
+  .recipe-unit-toggle.recipe-import-methods button {
+    min-height: 36px;
+    font-size: 12px;
+    font-weight: 650;
+  }
+  .recipe-import-photo {
+    display: block;
+    width: 100%;
+    max-height: 140px;
+    margin-top: 8px;
+    object-fit: cover;
+    border-radius: 8px;
+  }
+  .imported-photo-remove {
+    margin-top: 6px;
+  }
+  .recipe-import-revision {
+    display: grid;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 1px solid currentColor;
+    border-top-color: color-mix(in srgb, currentColor 20%, transparent);
+  }
+  .recipe-import-revision textarea {
+    min-height: 64px;
+  }
+  .recipe-veganize-button {
+    margin-bottom: 8px;
+  }
+  .recipe-veganize-hint {
+    font-size: 0.8rem;
+  }
+  .recipe-import-banner p,
+  .recipe-import-body p {
+    margin: 3px 0 0;
+    line-height: 1.45;
+  }
+  .recipe-import-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .recipe-import-panel .quiet-button,
+  .recipe-import-banner .quiet-button {
+    min-height: 36px;
+    color: inherit;
+  }
+  @media (prefers-color-scheme: dark) {
+    .recipe-import-banner,
+    .recipe-import-panel {
+      border-color: #3a5142;
+      color: #d3e6d7;
+      background: #22372b;
+    }
+  }
   .recipe-editor {
     min-width: 0;
     padding: 14px;
@@ -6546,6 +7080,9 @@
     .recipe-unit-toggle button.active {
       color: #c8ebd0;
       background: #304d38;
+    }
+    .recipe-import-methods button:not(.active) {
+      color: #b6c8ba;
     }
     .recipe-view-category > div {
       border-color: #34463b;
