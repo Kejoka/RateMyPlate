@@ -1,11 +1,12 @@
 import { env } from '$env/dynamic/private';
 import {
-  isRecipeImportLanguage, recipeImportMaxLength, recipeImportUrlMaxLength,
+  recipeImageMaxBytes, type ImportedRecipePhoto, isRecipeImportLanguage, recipeImportMaxLength, recipeImportUrlMaxLength,
   recipeRevisionInstructionMaxLength, recipeRevisionMaxLength
 } from '$lib/recipe-import';
 import { importRecipe, recipeImportProviders, recipePhotoMatches, type RecipeImportEnv } from '$lib/server/recipe-import';
 import { jsonRecord, parsePageJson } from '$lib/server/recipe-page-content';
-import { fetchRecipePhoto, type RecipePhotoCandidate } from '$lib/server/recipe-photo';
+import { imageDimensionsFromData } from 'image-dimensions';
+import { readImageBytes, fetchRecipePhoto, type RecipePhotoCandidate } from '$lib/server/recipe-photo';
 import { publicRecipeUrl } from '$lib/server/recipe-public-fetch';
 import { fetchRecipeUrl } from '$lib/server/recipe-url-import';
 import { json, type RequestHandler } from '@sveltejs/kit';
@@ -48,13 +49,15 @@ export const POST: RequestHandler = async ({ request, url, platform }) => {
   const jwt = request.headers.get('Authorization')?.match(/^Bearer\s+(\S+)$/i)?.[1];
   if (!jwt) return failure('signIn', 401);
   if (!endpoint || !projectId) return failure('unavailable', 503);
-  if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('text/plain')) {
-    return failure('invalidText', 415);
-  }
   const language = url.searchParams.get('language') ?? 'original';
   if (!isRecipeImportLanguage(language)) return failure('invalidLanguage', 400);
   const source = url.searchParams.get('source') ?? 'text';
-  if (source !== 'text' && source !== 'url' && source !== 'revise' && source !== 'veganize') return failure('invalidSource', 400);
+  if (source !== 'image' && source !== 'text' && source !== 'url' && source !== 'revise' && source !== 'veganize') return failure('invalidSource', 400);
+
+  const mime = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+  if (source === 'image' ? mime !== 'image/jpeg' : mime !== 'text/plain') {
+    return failure(source === 'image' ? 'invalidImage' : 'invalidText', 415);
+  }
 
   const bindings = (platform as { env?: RecipeImportEnv } | undefined)?.env;
   const providerEnv: RecipeImportEnv = {
@@ -89,9 +92,17 @@ export const POST: RequestHandler = async ({ request, url, platform }) => {
     stage = 'input';
     const revision = source === 'revise' || source === 'veganize';
     const maxLength = revision ? recipeRevisionMaxLength : source === 'url' ? recipeImportUrlMaxLength : recipeImportMaxLength;
-    const input = await readRecipeText(request, maxLength);
+    let image: ImportedRecipePhoto | undefined;
+    if (source === 'image') {
+      const bytes = await readImageBytes(request, recipeImageMaxBytes);
+      const dimensions = bytes && imageDimensionsFromData(bytes);
+      if (!bytes || dimensions?.type !== 'jpeg' || !dimensions.width || !dimensions.height
+        || Math.max(dimensions.width, dimensions.height) > 2560) return failure('invalidImage', 400);
+      image = { mimeType: 'image/jpeg', data: Buffer.from(bytes).toString('base64') };
+    }
+    const input = image ? '' : await readRecipeText(request, maxLength);
     if (input === null || input.length > maxLength) return failure('tooLong', 413);
-    if (!input) return failure(source === 'url' ? 'invalidUrl' : 'invalidText', 400);
+    if (!image && !input) return failure(source === 'url' ? 'invalidUrl' : 'invalidText', 400);
     let text = input;
     let sourceUrl: string | undefined;
     let photoCandidate: RecipePhotoCandidate | undefined;
@@ -117,7 +128,7 @@ export const POST: RequestHandler = async ({ request, url, platform }) => {
       photoCandidate = page.photo;
     }
     stage = 'providers';
-    const providers = recipeImportProviders(providerEnv, text, language, source);
+    const providers = recipeImportProviders(providerEnv, text, language, source, image);
     if (!providers.length) {
       console.warn('No recipe import providers are configured');
       return failure('unavailable', 503);

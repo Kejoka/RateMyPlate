@@ -69,6 +69,8 @@
   import {
     isRecipeImportLanguage,
     recipeImportMaxLength,
+    recipeImageMaxBytes,
+    type RecipeImportMode,
     recipeImportUrlMaxLength,
     recipeRevisionInput,
     recipeRevisionInstructionMaxLength,
@@ -323,7 +325,14 @@
     | { kind: "failed"; errorKey: string };
   let recipeImport = $state<RecipeImport>({ kind: "idle" });
   let recipeImportOpen = $state(false);
-  let recipeImportSource = $state<"text" | "url">("text");
+  let recipeImportSource = $state<RecipeImportMode>("text");
+  let recipeImportImage = $state<File>();
+  let importPreview = $state("");
+  $effect(() => {
+    const url = recipeImportImage ? URL.createObjectURL(recipeImportImage) : "";
+    importPreview = url;
+    return () => { if (url) URL.revokeObjectURL(url); };
+  });
   let recipeImportText = $state("");
   let recipeImportUrl = $state("");
   let recipeRevisionText = $state("");
@@ -338,8 +347,8 @@
     imageFromImport: boolean;
     category: string;
   } | undefined;
-  const recipeImportInput = $derived((recipeImportSource === "url" ? recipeImportUrl : recipeImportText).trim());
-  const hasImportDraft = $derived(recipeImport.kind !== "idle" || Boolean(recipeImportText.trim() || recipeImportUrl.trim()));
+  const recipeImportInput = $derived(recipeImportSource === "image" ? recipeImportImage : (recipeImportSource === "url" ? recipeImportUrl : recipeImportText).trim());
+  const hasImportDraft = $derived(recipeImport.kind !== "idle" || Boolean(recipeImportImage || recipeImportText.trim() || recipeImportUrl.trim()));
   const recipeImportStatus = $derived(
     recipeImport.kind === "running" ? (
       recipeImport.source === "url" ? "recipeImportReadingUrl" :
@@ -1345,6 +1354,7 @@
     recipeImportSource = "text";
     recipeImportText = "";
     recipeImportUrl = "";
+    recipeImportImage = undefined;
     recipeRevisionText = "";
     recipeImportLanguage = null;
     lastImportedRecipeName = "";
@@ -1358,7 +1368,7 @@
     }
   }
 
-  function setRecipeImportSource(source: "text" | "url") {
+  function setRecipeImportSource(source: RecipeImportMode) {
     if (source === recipeImportSource || recipeImport.kind === "running") return;
     recipeImportSource = source;
     invalidateParsedRecipe();
@@ -1367,10 +1377,10 @@
   function readRecipeImport() {
     const outputLanguage = recipeImportLanguage ?? language;
     recipeImportLanguage = outputLanguage;
-    void runRecipeImport(recipeImportSource, recipeImportInput, outputLanguage);
+    if (recipeImportInput) void runRecipeImport(recipeImportSource, recipeImportInput, outputLanguage);
   }
 
-  async function runRecipeImport(source: RecipeImportSource, input: string, outputLanguage: RecipeImportLanguage, originalSource?: string) {
+  async function runRecipeImport(source: RecipeImportSource, input: string | File, outputLanguage: RecipeImportLanguage, originalSource?: string) {
     if (!currentUser || editingMeal || mealBusy || recipeImport.kind === "running" || !input) return;
     const previous = recipeImport.kind === "ready" || recipeImport.kind === "review" ? recipeImport : undefined;
     const revising = source === "revise" || source === "veganize";
@@ -1381,11 +1391,22 @@
     importController = controller;
     recipeImport = { kind: "running", source };
     try {
+      let body: string | File = input;
+      if (typeof input !== "string") {
+        try {
+          body = await compressImageToJpeg(input, { maxDimension: 2560, maxBytes: recipeImageMaxBytes });
+          if (body.size > recipeImageMaxBytes) throw new Error("Image too large");
+        } catch {
+          if (importController === controller) restoreDraft("recipeImportInvalidImage");
+          return;
+        }
+        if (controller.signal.aborted) return;
+      }
       const { jwt } = await account.createJWT();
       const response = await fetch(`/api/recipe-import?language=${outputLanguage}&source=${source}`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "text/plain;charset=UTF-8" },
-        body: input,
+        headers: { Authorization: `Bearer ${jwt}`, "Content-Type": typeof body === "string" ? "text/plain;charset=UTF-8" : body.type },
+        body,
         signal: controller.signal,
       });
       if (importController !== controller) return;
@@ -1399,6 +1420,7 @@
         if (importController !== controller) return;
         const importErrors: Partial<Record<string, string>> = {
           invalidUrl: "recipeImportInvalidUrl",
+          invalidImage: "recipeImportInvalidImage",
           urlUnreadable: "recipeImportUrlUnreadable",
           urlRecipeMissing: "recipeImportUrlMissing",
           invalidRevision: "recipeRevisionFailed",
@@ -3322,6 +3344,8 @@
                       disabled={recipeImport.kind === "running"} onclick={() => setRecipeImportSource("text")}>{t("recipeImportFromText")}</button>
                     <button type="button" class:active={recipeImportSource === "url"} aria-pressed={recipeImportSource === "url"}
                       disabled={recipeImport.kind === "running"} onclick={() => setRecipeImportSource("url")}>{t("recipeImportFromUrl")}</button>
+                    <button type="button" class:active={recipeImportSource === "image"} aria-pressed={recipeImportSource === "image"}
+                      disabled={recipeImport.kind === "running"} onclick={() => setRecipeImportSource("image")}>{t("recipeImportFromImage")}</button>
                   </div>
                   {#if recipeImportSource === "url"}
                     <label class="field">
@@ -3341,6 +3365,27 @@
                       />
                     </label>
                     <p>{t("recipeImportUrlHelp")}</p>
+                    <p>{t("recipeImportInstagram")}</p>
+                  {:else if recipeImportSource === "image"}
+                    <label class="import-picker">
+                      <input type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                        disabled={recipeImport.kind === "running"}
+                        onchange={(event) => {
+                          const file = event.currentTarget.files?.[0];
+                          if (!file) return;
+                          event.currentTarget.value = "";
+                          recipeImportImage = file;
+                          invalidateParsedRecipe();
+                        }} />
+                      {#if importPreview}
+                        <img src={importPreview} alt={recipeImportImage?.name ?? ""} />
+                        {t("recipeImportChangeImage")}
+                      {:else}
+                        <ImagePlus size={24} />
+                        {t("recipeImportChooseImage")}
+                      {/if}
+                    </label>
+                    <p>{t("recipeImportImageHelp")}</p>
                   {:else}
                     <label class="field">
                       <span>{t("recipeImportText")}</span>
@@ -3403,7 +3448,7 @@
                         class="primary-button"
                         disabled={!recipeImportInput || mealBusy}
                         onclick={readRecipeImport}
-                      >{t(recipeImportSource === "url" ? "recipeImportReadUrl" : "recipeImportParse")} <Sparkles size={15} /></button>
+                      >{t(recipeImportSource === "image" ? "recipeImportReadImage" : recipeImportSource === "url" ? "recipeImportReadUrl" : "recipeImportParse")} <Sparkles size={15} /></button>
                     {/if}
                     {#if hasImportDraft}
                       <button type="button" class="quiet-button" disabled={imageProcessing || mealBusy} onclick={closeRecipeEditor}>
@@ -6028,6 +6073,34 @@
     min-height: 36px;
     font-size: 12px;
     font-weight: 650;
+  }
+  .import-picker {
+    position: relative;
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    padding: 18px;
+    border: 1px dashed currentColor;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .import-picker:focus-within {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+  .import-picker input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .import-picker img {
+    max-height: 180px;
+    max-width: 100%;
+    border-radius: 6px;
   }
   .recipe-import-photo {
     display: block;

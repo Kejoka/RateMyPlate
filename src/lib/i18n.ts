@@ -135,13 +135,26 @@ export const translations: Record<Language, Record<string, string>> = {
     recipeImportFromText: "From text",
     recipeImportFromUrl: "From a link",
     recipeImportUrl: "Recipe link",
-    recipeImportUrlHelp: "Use a public recipe page, Instagram post or Reel, or TikTok video.",
+    recipeImportUrlHelp: "Use a public recipe page or TikTok video.",
+    recipeImportInstagram:
+      "Instagram links don’t work. Upload a screenshot under From image or paste the caption under From text.",
+    recipeImportFromImage: "From image",
+    recipeImportChooseImage: "Choose a photo or screenshot",
+    recipeImportChangeImage: "Change image",
+    recipeImportImageHelp:
+      "Choose an image with readable ingredients or instructions. The image is sent to AI for extraction only.",
+    recipeImportReadImage: "Import from image",
+    recipeImportInvalidImage:
+      "Couldn’t read this image. Try a JPEG, PNG or WebP.",
     recipeImportReadUrl: "Import from link",
     recipeImportReadingUrl: "Reading and parsing the recipe link…",
     recipeImportInvalidUrl: "Enter a valid public web link.",
-    recipeImportUrlUnreadable: "This link couldn’t be read. You can paste the recipe or video caption under From text.",
-    recipeImportUrlMissing: "No readable recipe text or captions were found. Try pasting the recipe under From text.",
-    recipeImportUrlFailed: "The recipe couldn’t be extracted from this link. Try again or paste the ingredients and steps under From text.",
+    recipeImportUrlUnreadable:
+      "This link couldn’t be read. You can paste the recipe or video caption under From text.",
+    recipeImportUrlMissing:
+      "No readable recipe text or captions were found. Try pasting the recipe under From text.",
+    recipeImportUrlFailed:
+      "The recipe couldn’t be extracted from this link. Try again or paste the ingredients and steps under From text.",
     recipeImportText: "Recipe text",
     recipeImportPlaceholder:
       "Paste a recipe or dictate it with your phone’s keyboard.",
@@ -175,17 +188,21 @@ export const translations: Record<Language, Record<string, string>> = {
     recipeImportTooLong:
       "This recipe text is too long. Shorten it and try again.",
     recipeRevisionLabel: "What would you like to change?",
-    recipeRevisionPlaceholder: "E.g. Use frozen spinach and make it for four people.",
+    recipeRevisionPlaceholder:
+      "E.g. Use frozen spinach and make it for four people.",
     recipeRevisionApply: "Revise with AI",
     recipeRevisionInProgress: "Revising your recipe…",
     recipeRevisionReady: "Your revised recipe is ready.",
-    recipeRevisionFailed: "The recipe couldn’t be revised. Try again or edit it directly.",
+    recipeRevisionFailed:
+      "The recipe couldn’t be revised. Try again or edit it directly.",
     recipeRevisionTooLong: "This recipe is too long to revise with AI.",
     recipeVeganize: "Veganize",
     recipeVeganizeInProgress: "Creating a vegan version…",
     recipeVeganizeReady: "Your vegan version is ready.",
-    recipeVeganizeReview: "Check the substitutions and vegan label before saving.",
-    recipeVeganizeDraftBusy: "Save or clear your current AI import to start a new draft.",
+    recipeVeganizeReview:
+      "Check the substitutions and vegan label before saving.",
+    recipeVeganizeDraftBusy:
+      "Save or clear your current AI import to start a new draft.",
     foodCategory: "Food category",
     noFoodCategory: "No category",
     allFoodCategories: "All categories",
@@ -511,23 +528,37 @@ export const translations: Record<Language, Record<string, string>> = {
     mealNote: "Notiz zum Rezept",
     recipe: "Rezept",
     recipeImportTitle: "KI-Rezeptimport",
-    recipeImportFromText: "Aus Text",
-    recipeImportFromUrl: "Aus Link",
+    recipeImportFromText: "Text",
+    recipeImportFromUrl: "Link",
     recipeImportUrl: "Rezeptlink",
-    recipeImportUrlHelp: "Verwende eine öffentliche Rezeptseite, einen Instagram-Beitrag oder ein Reel oder ein TikTok-Video.",
+    recipeImportUrlHelp:
+      "Verwende eine öffentliche Rezeptseite oder ein TikTok-Video.",
+    recipeImportInstagram:
+      "Instagram-Links funktionieren nicht. Lade unter „Bild“ einen Screenshot hoch oder füge die Beschreibung unter „Text“ ein.",
+    recipeImportFromImage: "Bild",
+    recipeImportChooseImage: "Foto oder Screenshot auswählen",
+    recipeImportChangeImage: "Bild wechseln",
+    recipeImportImageHelp:
+      "Wähle ein Bild mit gut lesbaren Zutaten oder Zubereitungsschritten. Die KI erhält das Bild nur zum Auslesen.",
+    recipeImportReadImage: "Aus Bild importieren",
+    recipeImportInvalidImage:
+      "Das Bild konnte nicht gelesen werden. Versuche es mit JPEG, PNG oder WebP.",
     recipeImportReadUrl: "Aus Link importieren",
     recipeImportReadingUrl: "Das Rezept wird vom Link geladen und ausgelesen …",
     recipeImportInvalidUrl: "Gib einen gültigen öffentlichen Link ein.",
-    recipeImportUrlUnreadable: "Der Link konnte nicht gelesen werden. Füge das Rezept oder die Videobeschreibung unter „Aus Text“ ein.",
-    recipeImportUrlMissing: "Es wurden kein lesbarer Rezepttext und keine Untertitel gefunden. Füge das Rezept unter „Aus Text“ ein.",
-    recipeImportUrlFailed: "Das Rezept konnte nicht aus diesem Link übernommen werden. Versuche es erneut oder füge Zutaten und Schritte unter „Aus Text“ ein.",
+    recipeImportUrlUnreadable:
+      "Der Link konnte nicht gelesen werden. Füge das Rezept oder die Videobeschreibung unter „Text“ ein.",
+    recipeImportUrlMissing:
+      "Es wurden kein lesbarer Rezepttext und keine Untertitel gefunden. Füge das Rezept unter „Text“ ein.",
+    recipeImportUrlFailed:
+      "Das Rezept konnte nicht aus diesem Link übernommen werden. Versuche es erneut oder füge Zutaten und Schritte unter „Text“ ein.",
     recipeImportText: "Rezepttext",
     recipeImportPlaceholder:
       "Füge ein Rezept ein oder diktiere es über die Tastatur deines Handys.",
     recipeImportOutputLanguage: "Rezeptsprache",
     recipeImportOriginalLanguage: "Originalsprache beibehalten",
     recipeImportPrivacy:
-      "Rezeptinhalte, Änderungswünsche und mögliche Rezeptfotos können an einen kostenlosen KI-Anbieter gesendet werden.",
+      "Rezeptinhalte, Änderungswünsche und mögliche Rezeptfotos werden an einen KI-Anbieter gesendet. Mit den Daten wird möglicherweise Training durchgeführt",
     recipeImportParse: "Rezept aus Text erstellen",
     recipeImportInProgress: "Dein Rezept wird ausgelesen …",
     recipeImportBackground:
@@ -555,17 +586,22 @@ export const translations: Record<Language, Record<string, string>> = {
     recipeImportTooLong:
       "Dieser Rezepttext ist zu lang. Kürze ihn und versuche es erneut.",
     recipeRevisionLabel: "Was möchtest du ändern?",
-    recipeRevisionPlaceholder: "Z. B. Verwende TK-Spinat und rechne das Rezept für vier Personen um.",
+    recipeRevisionPlaceholder:
+      "Z. B. Verwende TK-Spinat und rechne das Rezept für vier Personen um.",
     recipeRevisionApply: "Mit KI anpassen",
     recipeRevisionInProgress: "Dein Rezept wird angepasst …",
     recipeRevisionReady: "Dein angepasstes Rezept ist fertig.",
-    recipeRevisionFailed: "Das Rezept konnte nicht angepasst werden. Versuche es erneut oder ändere es direkt.",
-    recipeRevisionTooLong: "Dieses Rezept ist zu lang, um es mit KI anzupassen.",
+    recipeRevisionFailed:
+      "Das Rezept konnte nicht angepasst werden. Versuche es erneut oder ändere es direkt.",
+    recipeRevisionTooLong:
+      "Dieses Rezept ist zu lang, um es mit KI anzupassen.",
     recipeVeganize: "Vegan machen",
     recipeVeganizeInProgress: "Eine vegane Variante wird erstellt …",
     recipeVeganizeReady: "Deine vegane Variante ist fertig.",
-    recipeVeganizeReview: "Prüfe die Ersatzzutaten und die Vegan-Kennzeichnung vor dem Speichern.",
-    recipeVeganizeDraftBusy: "Speichere oder verwirf zuerst deinen aktuellen KI-Import.",
+    recipeVeganizeReview:
+      "Prüfe die Ersatzzutaten und die Vegan-Kennzeichnung vor dem Speichern.",
+    recipeVeganizeDraftBusy:
+      "Speichere oder verwirf zuerst deinen aktuellen KI-Import.",
     foodCategory: "Rezeptkategorie",
     noFoodCategory: "Keine Kategorie",
     allFoodCategories: "Alle Kategorien",

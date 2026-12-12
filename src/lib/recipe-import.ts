@@ -1,13 +1,15 @@
 import type { Language } from './i18n';
 import type { DietaryTag, StructuredRecipe } from './types';
 
+export const recipeImageMaxBytes = 1_500_000;
 export const recipeImportMaxLength = 4000;
 export const recipeImportUrlMaxLength = 1000;
 export const recipeRevisionInstructionMaxLength = 700;
 export const recipeRevisionMaxLength = 40_000;
 
 export type RecipeImportLanguage = Language | 'original';
-export type RecipeImportSource = 'text' | 'url' | 'revise' | 'veganize';
+export type RecipeImportMode = 'text' | 'url' | 'image';
+export type RecipeImportSource = RecipeImportMode | 'revise' | 'veganize';
 
 export function isRecipeImportLanguage(value: string): value is RecipeImportLanguage {
   return value === 'en' || value === 'de' || value === 'original';

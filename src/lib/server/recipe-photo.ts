@@ -17,25 +17,8 @@ export async function fetchRecipePhoto(candidate: RecipePhotoCandidate, signal: 
       allowedHost: candidate.allowedHost,
       maxBytes
     }, async (response) => {
-      if (!response.body || Number(response.headers.get('Content-Length')) > maxBytes) return;
-      const reader = response.body.getReader();
-      const data = new Uint8Array(maxBytes);
-      let size = 0;
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (size + value.length > maxBytes) {
-            await reader.cancel();
-            return;
-          }
-          data.set(value, size);
-          size += value.length;
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      const bytes = data.subarray(0, size);
+      const bytes = await readImageBytes(response, maxBytes);
+      if (!bytes) return;
       const image = imageDimensionsFromData(bytes);
       if (!image || Math.min(image.width, image.height) < 240 || image.width * image.height > 16_000_000) return;
       if (image.type !== 'jpeg' && image.type !== 'png' && image.type !== 'webp') return;
@@ -48,4 +31,26 @@ export async function fetchRecipePhoto(candidate: RecipePhotoCandidate, signal: 
   } catch {
     return undefined;
   }
+}
+
+export async function readImageBytes(response: Request | Response, maxBytes: number) {
+  if (!response.body || Number(response.headers.get('Content-Length')) > maxBytes) return;
+  const reader = response.body.getReader();
+  const data = new Uint8Array(maxBytes);
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (size + value.length > maxBytes) {
+        await reader.cancel();
+        return;
+      }
+      data.set(value, size);
+      size += value.length;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return data.subarray(0, size);
 }

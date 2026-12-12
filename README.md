@@ -83,7 +83,7 @@ The Appwrite endpoint and project ID for this job are set in `wrangler.jsonc`. D
 
 ### AI recipe import
 
-Signed-in users can open **Add a recipe → AI recipe import** and choose **From text** or **From a link**. Link import reads structured recipe data or visible text on public recipe pages. For Instagram and TikTok it uses public descriptions and any published caption tracks it can retrieve. The original link is saved as the recipe source. The import defaults to the app language, with English, German, and the original language available.
+Signed-in users can open **Add a recipe → AI recipe import** and choose **From text**, **From a link**, or **From image**. Link import reads structured recipe data or visible text on public recipe pages. For TikTok it uses public descriptions and any published caption tracks it can retrieve. The original link is saved as the recipe source. Instagram links are unsupported. Use a screenshot of the caption or paste its text. Image import reads recipe text from a photo or screenshot and keeps it separate from the cover photo. The import defaults to the app language, with English, German, and the original language available.
 
 The app keeps the draft available while users browse. Users can request changes in plain language or choose **Veganize**, then review the result before filling the editor and saving. The **Veganize** button on a saved recipe opens a new draft for recipes with ingredients or steps.
 
