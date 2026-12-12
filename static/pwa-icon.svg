@@ -1,11 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
-  <rect width="180" height="180" fill="#1d3128" />
-  <g transform="translate(1 0)" fill="#f4efe2">
-    <rect x="35" y="33" width="8" height="34" rx="4" />
-    <rect x="47" y="33" width="8" height="34" rx="4" />
-    <rect x="59" y="33" width="8" height="34" rx="4" />
-    <rect x="71" y="33" width="8" height="34" rx="4" />
-    <path d="M33 62h48v5c0 13-7 23-17 29v48a7 7 0 0 1-14 0V96C40 90 33 80 33 67z" />
-    <path fill-rule="evenodd" d="M98 33h17c19 0 30 11 30 29s-11 30-30 30h-3v52a7 7 0 0 1-14 0V33zm14 13v32h4c10 0 16-6 16-16s-6-16-16-16h-4z" />
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256">
+  <title>RateMyPlate</title>
+  <rect width="256" height="256" fill="#91DEA8"/>
+  <g fill="#103A2B">
+    <path d="M47 138H209Q216 138 215 145C210 176 184 197 155 204L154 209Q153 214 147 214H109Q103 214 102 209L101 204C72 197 46 176 41 145Q40 138 47 138Z"/>
+    <path d="M121 44Q128 30 135 44L145 65L168 68Q184 70 172 82L155 98L158 115Q160 128 148 122L128 112L108 122Q96 128 98 115L101 98L84 82Q72 70 88 68L111 65Z"/>
+    <path d="M48 89Q72 91 80 123Q51 118 44 94Q42 88 48 89ZM208 89Q184 91 176 123Q205 118 212 94Q214 88 208 89Z"/>
   </g>
 </svg>

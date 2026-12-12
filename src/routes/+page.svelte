@@ -2164,7 +2164,7 @@
 {#if appwriteConfigured && !authReady}
   <div class="auth-shell auth-loading">
     <div class="auth-card">
-      <div class="brand-mark"><Utensils size={19} strokeWidth={2.2} /></div>
+      <img class="brand-mark" src="/app-icon.svg" alt="" width="34" height="34" />
       <h1>{t("loadingAccount")}</h1>
       <p>{t("checkingSession")}</p>
     </div>
@@ -2174,7 +2174,7 @@
     <div class="auth-card auth-card-wide">
       <div class="auth-visual">
         <div class="brand-row">
-          <div class="brand-mark"><Utensils size={19} strokeWidth={2.2} /></div>
+          <img class="brand-mark" src="/app-icon.svg" alt="" width="34" height="34" />
           <div>
             <div class="brand-name">RateMyPlate</div>
             <div class="brand-subtitle">{t("brandSubtitle")}</div>
@@ -2280,7 +2280,7 @@
       class="sidebar"
     >
       <div class="brand-row">
-        <div class="brand-mark"><Utensils size={19} strokeWidth={2.2} /></div>
+        <img class="brand-mark" src="/app-icon.svg" alt="" width="34" height="34" />
         <div>
           <div class="brand-name">RateMyPlate</div>
           <div class="brand-subtitle">{t("brandSubtitle")}</div>
@@ -4039,13 +4039,9 @@
     padding: 0 10px;
   }
   .brand-mark {
-    width: 34px;
-    height: 34px;
-    display: grid;
-    place-items: center;
-    border-radius: 11px;
-    color: #1d3128;
-    background: #f1b98e;
+    display: block;
+    flex-shrink: 0;
+    border-radius: 9px;
   }
   .brand-name {
     font-family: "DM Serif Display", Georgia, serif;
@@ -6952,9 +6948,6 @@
   }
   .profile-avatar input {
     display: none;
-  }
-  .brand-mark {
-    background: #78c990;
   }
   .profile-avatar,
   .top-avatar {
