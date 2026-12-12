@@ -142,7 +142,7 @@ async function postJson(url: string, headers: Record<string, string>, body: unkn
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    redirect: 'error',
+    redirect: 'manual',
     signal
   });
   if (!response.ok) {

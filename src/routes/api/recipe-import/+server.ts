@@ -64,26 +64,29 @@ export const POST: RequestHandler = async ({ request, url, platform }) => {
     AI: bindings?.AI
   };
 
+  let stage = 'account';
   try {
     const account = await fetch(`${endpoint}/account`, {
       headers: { 'X-Appwrite-Project': projectId, 'X-Appwrite-JWT': jwt },
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(8000)])
     });
     if (!account.ok) {
       await account.body?.cancel();
-      return account.status === 401 || account.status === 403
-        ? failure('signIn', 401)
-        : failure('unavailable', 503);
+      if (account.status === 401 || account.status === 403) return failure('signIn', 401);
+      console.warn('Recipe import Appwrite request failed', account.status);
+      return failure('unavailable', 503);
     }
     const user = await account.json() as { $id?: string };
     if (!user.$id) return failure('signIn', 401);
 
+    stage = 'rateLimit';
     const limiter = bindings?.RECIPE_IMPORT_RATE_LIMIT;
     if (limiter && !(await limiter.limit({ key: user.$id })).success) {
       return failure('rateLimited', 429);
     }
 
+    stage = 'input';
     const revision = source === 'revise' || source === 'veganize';
     const maxLength = revision ? recipeRevisionMaxLength : source === 'url' ? recipeImportUrlMaxLength : recipeImportMaxLength;
     const input = await readRecipeText(request, maxLength);
@@ -113,8 +116,12 @@ export const POST: RequestHandler = async ({ request, url, platform }) => {
       sourceUrl = page.source;
       photoCandidate = page.photo;
     }
+    stage = 'providers';
     const providers = recipeImportProviders(providerEnv, text, language, source);
-    if (!providers.length) return failure('unavailable', 503);
+    if (!providers.length) {
+      console.warn('No recipe import providers are configured');
+      return failure('unavailable', 503);
+    }
 
     const googleKey = providerEnv.GOOGLE_AI_STUDIO_API_KEY;
     const photoRequest = photoCandidate && (!photoCandidate.needsReview || googleKey)
@@ -130,7 +137,8 @@ export const POST: RequestHandler = async ({ request, url, platform }) => {
       if (matches) recipe.photo = photo;
     }
     return json(recipe, { headers });
-  } catch {
+  } catch (error) {
+    console.warn('Recipe import request failed', stage, error instanceof Error ? error.name : 'UnknownError');
     return failure('unavailable', 503);
   }
 };
