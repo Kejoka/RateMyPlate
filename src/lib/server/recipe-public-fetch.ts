@@ -112,25 +112,3 @@ export async function readPublicResource<T>(initialUrl: URL, signal: AbortSignal
     await dispatcher?.destroy();
   }
 }
-
-export async function readMediaBytes(response: Response, maxBytes: number) {
-  if (!response.body || Number(response.headers.get('Content-Length')) > maxBytes) return;
-  const reader = response.body.getReader();
-  const data = new Uint8Array(maxBytes);
-  let size = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (size + value.length > maxBytes) {
-        await reader.cancel();
-        return;
-      }
-      data.set(value, size);
-      size += value.length;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return data.subarray(0, size);
-}

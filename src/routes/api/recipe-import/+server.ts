@@ -109,11 +109,7 @@ export const POST: RequestHandler = async ({ request, url, platform }) => {
     if (source === 'url') {
       const link = publicRecipeUrl(input);
       if (!link) return failure('invalidUrl', 400);
-      const ai = providerEnv.AI;
-      const transcribe = ai && providerEnv.RECIPE_IMPORT_WORKERS_AI_FREE === 'true'
-        ? (audio: string) => ai.run('@cf/openai/whisper-large-v3-turbo', { audio })
-        : undefined;
-      const page = await fetchRecipeUrl(link, language, request.signal, transcribe);
+      const page = await fetchRecipeUrl(link, language, request.signal);
       if (!page) return failure('urlUnreadable', 422);
       if (!page.text) return failure('urlRecipeMissing', 422);
       text = page.text;
