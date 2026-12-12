@@ -4,7 +4,9 @@ import type { ImportedRecipe, ImportedRecipePhoto, RecipeImportLanguage, RecipeI
 import { foodCategories, type RecipeIngredient } from '$lib/types';
 import { importedIngredientAmount, localizeFlourInstructions, localizeImportedFlour, normalizeImportMeasurement } from './recipe-ingredient-import';
 
-type CloudflareAI = { run(model: string, input: Record<string, unknown>): Promise<unknown> };
+type CloudflareAI = {
+  run(model: string, input: Record<string, unknown>, options?: { rejectIfBusy: boolean }): Promise<unknown>;
+};
 
 export type RecipeImportEnv = {
   OPENROUTER_API_KEY?: string;
@@ -55,15 +57,17 @@ const record = (value: unknown) =>
     ? value as Record<string, unknown>
     : null;
 
+class ProviderOutputError extends Error {}
+
 function boundedText(value: unknown, limit: number) {
-  if (typeof value !== 'string' || value.length > limit) throw new Error('Invalid recipe field');
+  if (typeof value !== 'string' || value.length > limit) throw new ProviderOutputError('Invalid recipe field');
   return value.trim();
 }
 
 function linkedStep(text: string, groups: RecipeIngredient[][], language: RecipeImportLanguage) {
   return text.replace(/\[\[(\d+)\]\]/g, (_, index: string) => {
     const ingredients = groups[Number(index) - 1];
-    if (!ingredients) throw new Error('Invalid ingredient link');
+    if (!ingredients) throw new ProviderOutputError('Invalid ingredient link');
     return ingredients.map((item) => item.amount ? `{{${item.id}}}` : item.name).join(language === 'de' ? ' und ' : ' and ');
   });
 }
@@ -75,16 +79,16 @@ function normalizeRecipe(output: unknown, sourceText: string, language: RecipeIm
   const data = record(parsed);
   if (!data || !Array.isArray(data.ingredients) || !Array.isArray(data.steps)
     || data.ingredients.length > 60 || data.steps.length > 40) {
-    throw new Error('Invalid recipe format');
+    throw new ProviderOutputError('Invalid recipe format');
   }
 
   const ingredientGroups = data.ingredients.map((value: unknown) => {
     const row = record(value);
-    if (!row) throw new Error('Invalid ingredient');
+    if (!row) throw new ProviderOutputError('Invalid ingredient');
     const name = boundedText(row.name, 240);
     const amount = importedIngredientAmount(row.amount);
     if (!name || typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0 || amount > 100000) {
-      throw new Error('Invalid ingredient amount or name');
+      throw new ProviderOutputError('Invalid ingredient amount or name');
     }
     return localizeImportedFlour(normalizeImportMeasurement({
       id: createRecipeId(),
@@ -101,7 +105,7 @@ function normalizeRecipe(output: unknown, sourceText: string, language: RecipeIm
     const instructions = linkedStep(flourSplit ? localizeFlourInstructions(text) : text, ingredientGroups, language);
     return { id: createRecipeId(), instructions };
   }).filter((step) => step.instructions);
-  if (!ingredients.length && !steps.length) throw new Error('No recipe found');
+  if (!ingredients.length && !steps.length) throw new ProviderOutputError('No recipe found');
 
   const portions = data.portions;
   const validPortions = typeof portions === 'number' && Number.isInteger(portions)
@@ -131,7 +135,7 @@ function chatOutput(value: unknown) {
     choices?: { finish_reason?: string; message?: { content?: unknown } }[];
   } | null;
   const choice = response?.choices?.[0];
-  if (choice?.finish_reason === 'length') throw new Error('Incomplete output');
+  if (choice?.finish_reason === 'length') throw new ProviderOutputError('Incomplete output');
   return choice?.message?.content ?? response?.response;
 }
 
@@ -173,7 +177,7 @@ async function googleRecipeOutput(key: string, parts: GooglePromptPart[], maxTok
     candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[];
   };
   const candidate = result.candidates?.[0];
-  if (candidate?.finishReason !== 'STOP') throw new Error('Incomplete output');
+  if (candidate?.finishReason !== 'STOP') throw new ProviderOutputError('Incomplete output');
   return candidate.content?.parts?.filter((part) => !part.thought).map((part) => part.text ?? '').join('');
 }
 
@@ -273,8 +277,9 @@ export function recipeImportProviders(env: RecipeImportEnv, text: string, langua
         temperature: 0.1,
         max_completion_tokens: maxOutputTokens,
         response_format: { type: 'json_object' },
+        chat_template_kwargs: { enable_thinking: false },
         store: false
-      }))
+      }, { rejectIfBusy: true }))
     });
   }
 
@@ -308,7 +313,10 @@ export async function importRecipe(
       }
       const reason = error instanceof ProviderHttpError
         ? [error.status, error.limitSource].filter(Boolean).join(' ')
-        : 'unavailable or invalid output';
+        : error instanceof ProviderOutputError ? error.message
+        : error instanceof SyntaxError ? 'Invalid JSON'
+        : error instanceof DOMException && error.name === 'TimeoutError' ? 'Timed out'
+        : 'Unavailable';
       console.warn('Recipe import provider failed', provider.name, reason);
     }
   }
