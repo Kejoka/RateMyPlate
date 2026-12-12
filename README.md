@@ -47,7 +47,7 @@ The two spaces have separate users, meals, ratings, profiles, notifications, and
 
 Production database operations go through the same-origin `/api/private-data` Worker endpoint. It verifies the signed-in user's Appwrite JWT and checks the meal owner, group membership, group admin, or notification recipient before using the server-only `APPWRITE_API_KEY`. The key must be a Cloudflare **runtime secret**, never a `VITE_` or build variable. Use only these API key scopes: `rows.read`, `rows.write`, `teams.read`, `teams.write`, `files.read`, and `files.write`.
 
-For the production Appwrite project, enable Row Security on `Meals`, `Ratings`, `Circles`, `Profiles`, and `Notifications`, then remove their table-level permissions. The Worker uses the API key for all table writes, so it does not need table-level user grants. Row permissions still protect direct Appwrite requests: meal and rating owners plus their group team can read; only owners can update/delete; profile rows are owner-only (username suggestions run through the authenticated Worker endpoint); notifications are readable by the recipient and sender; groups are readable by their members and manageable by their admin. Enable File Security on the photo bucket and remove bucket-wide access so each image follows its owner/group file permissions.
+For the production Appwrite project, enable Row Security on `Meals`, `Ratings`, `Circles`, `Profiles`, and `Notifications`, then remove their table-level permissions. The Worker uses the API key for writes and the signed-in user's JWT to list meal rows. Each meal grants read access to its author, every selected group team, and all signed-in users only when the author makes it public. Existing meals without the signed-in users grant stay private. The Worker checks the parent meal before returning its ratings or serving a linked photo. Enable File Security on the photo bucket and remove bucket-wide access. Profile rows are owner-only, notifications are readable by their recipient and sender, and groups are readable by members and manageable by their admin.
 
 ## Cloudflare Workers
 
@@ -110,11 +110,13 @@ The development and production projects have the schema below. Add these attribu
 | `date` | string | yes |
 | `recipe` | string | no |
 | `note` | string | yes |
-| `circle` | string | yes (empty means no group) |
+| `circle` | string | yes (legacy primary group name, may be empty) |
 | `imageId` | string | no |
 | `addedBy` | string | yes |
 | `ownerId` | string | yes |
 | `dietaryTags` | string array | no |
+
+Recipe visibility and group assignments are stored in the meal's existing row permissions. No new columns are required.
 
 ### `Ratings`
 
@@ -129,6 +131,8 @@ The development and production projects have the schema below. Add these attribu
 | `ownerId` | string | yes |
 
 The optional `valueHalf` integer column is configured in both Ratings tables to persist half-star ratings. For a new project, add it with a minimum of 1 and maximum of 10.
+
+Add an optional `review` string column to the development and production Ratings tables with a maximum length of 280 characters and no default. This lets group members read written reviews alongside the score. Scores saved before the column was available still appear. Review text kept only on a device can be shared by saving the rating again from that device once the column is available.
 
 The optional `dietaryTags` string-array column is configured in both Meals tables. When deploying against an older schema without this column, the app keeps dietary tags on the current device and saves the rest of the meal to Appwrite.
 

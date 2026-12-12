@@ -9,10 +9,8 @@
     Check,
     ChevronDown,
     ChevronRight,
-    CircleUserRound,
     Clock3,
     Filter,
-    Flame,
     Heart,
     ImagePlus,
     Leaf,
@@ -46,6 +44,7 @@
     listAppwriteCircles,
     listAppwriteCircleMembers,
     listAppwriteMeals,
+    listAppwriteRatings,
     listAppwriteNotifications,
     loginWithEmail,
     ensureAppwriteProfile,
@@ -63,7 +62,6 @@
     removeAppwriteCircleMember,
     searchAppwriteProfiles,
     loadAppwriteImagePreview,
-    migrateOwnedMealPermissions,
     unassignAppwriteMealsFromGroup,
   } from "$lib/appwrite";
   import { compressImageToJpeg } from "$lib/image";
@@ -86,7 +84,9 @@
     Circle,
     CircleMember,
     DietaryTag,
+    FoodCategory,
     Meal,
+    MealSavePhase,
     NewMeal,
     Rating,
     StructuredRecipe,
@@ -117,7 +117,7 @@
         "https://images.unsplash.com/photo-1555949258-eb67b1ef0ceb?auto=format&fit=crop&w=1200&q=88",
       recipe: "Miso butter noodles with charred broccolini",
       note: "A very good kind of weeknight dinner. Salty, silky and gone in ten minutes.",
-      circle: "Sunday table",
+      circle: "Sunday dinner club",
       addedBy: "Maya",
       accent: "#287344",
       ratings: [
@@ -178,7 +178,7 @@
         "https://images.unsplash.com/photo-1455621481073-d5bc1c40e3cb?auto=format&fit=crop&w=1200&q=88",
       recipe: "Green curry with tofu, green beans and jasmine rice",
       note: "A little too spicy for the first bite, exactly right by the last.",
-      circle: "Sunday table",
+      circle: "Sunday dinner club",
       addedBy: "Jon",
       accent: "#85be91",
       ratings: [
@@ -239,7 +239,7 @@
         "https://images.unsplash.com/photo-1532550907401-a500c9a57435?auto=format&fit=crop&w=1200&q=88",
       recipe: "Roast chicken with lemon, herbs and crispy potatoes",
       note: "Everyone had an opinion about the potatoes. Everyone asked for more.",
-      circle: "Sunday table",
+      circle: "Sunday dinner club",
       addedBy: "Maya",
       accent: "#56a06d",
       ratings: [
@@ -263,7 +263,7 @@
         "https://images.unsplash.com/photo-1590412200988-a436970781fa?auto=format&fit=crop&w=1200&q=88",
       recipe: "Tomato and pepper shakshuka with herbs",
       note: "Our original shared dinner. Still makes an appearance whenever we need cheering up.",
-      circle: "Sunday table",
+      circle: "Sunday dinner club",
       addedBy: "Jon",
       accent: "#2f8051",
       ratings: [
@@ -289,7 +289,12 @@
   ];
 
   const demoCircles: Circle[] = [
-    { id: "circle-1", name: "Sunday table", color: "#287344", mealCount: 4 },
+    {
+      id: "circle-1",
+      name: "Sunday dinner club",
+      color: "#287344",
+      mealCount: 4,
+    },
     {
       id: "circle-2",
       name: "Flat 4 dinner club",
@@ -301,9 +306,13 @@
 
   let meals = $state<Meal[]>(appwriteConfigured ? [] : seedMeals);
   let circles = $state<Circle[]>(appwriteConfigured ? [] : demoCircles);
-  let activeView = $state<"overview" | "meals" | "top">("overview");
+  type View = "overview" | "meals" | "group" | "top" | "recipes";
+  let activeView = $state<View>("overview");
+  let selectedGroupId = $state<string | null>(null);
+  const selectedGroup = $derived(circles.find((circle) => circle.id === selectedGroupId));
   let searchTerm = $state("");
   let selectedMeal = $state<Meal | null>(null);
+  const selectedMealId = $derived(selectedMeal?.id);
   let showAddModal = $state(false);
   let editingMeal = $state<Meal | null>(null);
   type RecipeImport =
@@ -343,6 +352,11 @@
     recipeImport.kind === "review" ? recipeImport.errorKey ?? "recipeImportReview" :
     recipeImport.kind === "failed" ? recipeImport.errorKey : "",
   );
+  const assignableGroups = $derived(
+    editingMeal && !editingMeal.id.startsWith("local-") && dataConfigured
+      ? circles.filter((group) => !/^(local|derived)-/.test(group.id))
+      : circles,
+  );
   let showCircleModal = $state(false);
   let editingCircle = $state<Circle | null>(null);
   let circleMembers = $state<CircleMember[]>([]);
@@ -351,7 +365,9 @@
   let showNotificationMenu = $state(false);
   let filterCircle = $state("all");
   let filterYear = $state("all");
-  let archiveSort = $state<"date" | "rating">("date");
+  let archiveSort = $state<"date" | "rating" | "name">("date");
+  let rankedDietaryFilter = $state<DietaryTag | "all" | "none">("all");
+  let rankedCategoryFilter = $state<FoodCategory | "all">("all");
   let savedMealIds = $state<string[]>([]);
   let showMobileNav = $state(false);
   let showMobileSearch = $state(false);
@@ -360,11 +376,21 @@
   let toastMessage = $state("");
   let ratingDraft = $state(0);
   let reviewDraft = $state("");
+  let ratingSaving = $state(false);
   let imageFile = $state<File | undefined>();
   let imagePreview = $state("");
   let imageFromImport = $state(false);
   let imageProcessing = $state(false);
-  let mealBusy = $state(false);
+  let mealSavePhase = $state<MealSavePhase | "refreshing-meals" | null>(null);
+  const mealBusy = $derived(mealSavePhase !== null);
+  const mealProgressKey = $derived.by(() => {
+    if (imageProcessing) return "convertingMealPhoto";
+    if (mealSavePhase === "uploading-image") return "uploadingMealPhoto";
+    if (mealSavePhase === "refreshing-meals") return "refreshingMeals";
+    if (mealSavePhase === "saving-meal")
+      return editingMeal ? "savingMealChanges" : "addingMeal";
+    return null;
+  });
   let imageSelectionId = 0;
   let currentUser = $state<AppUser | null>(null);
   let authReady = $state(!appwriteConfigured);
@@ -376,22 +402,18 @@
   let authError = $state("");
   let authBusy = $state(false);
   let dataBusy = $state(false);
-  let permissionMigrationUserId = $state("");
   let circleBusy = $state(false);
+  type DeleteTarget = { kind: "group"; item: Circle } | { kind: "dish"; item: Meal };
+  let deleteTarget = $state<DeleteTarget>();
+  let deleteDialog = $state<HTMLDialogElement>();
+  let deleteError = $state("");
+  let mealDeleteBusy = $state(false);
+  const deleteBusy = $derived(deleteTarget?.kind === "group" ? circleBusy : mealDeleteBusy);
   let language = $state<Language>("en");
   let recipeCategoryDraft = $state("");
   let recipePortionView = $state(2);
   let recipeUnitSystem = $state<"metric" | "imperial">("metric");
-  let newMeal = $state<NewMeal>({
-    name: "",
-    date: new Date().toISOString().slice(0, 10),
-    recipe: "",
-    recipeData: emptyRecipe(),
-    note: "",
-    circle: "",
-    image: "",
-    dietaryTags: [],
-  });
+  let newMeal = $state<NewMeal>(newRecipeDraft());
   let circleForm = $state({ name: "", color: "#48a868" });
   let circleInviteUsername = $state("");
   let circleInviteSuggestions = $state<UserProfile[]>([]);
@@ -414,6 +436,7 @@
     { id: "overview" as const, key: "overview", icon: LayoutDashboard },
     { id: "meals" as const, key: "myMeals", icon: Utensils },
     { id: "top" as const, key: "topRated", icon: Trophy },
+    { id: "recipes" as const, key: "allRecipes", icon: BookOpen },
   ];
 
   const selectableFoodCategories = foodCategories.filter((category) => category !== "brunch");
@@ -485,10 +508,13 @@
         meal.note === "Keine Notiz hinzugefügt."
           ? ""
           : meal.note,
-      circle: meal.circle,
+      groupIds: circles.filter((circle) => isInGroup(meal, circle)).map((circle) => circle.id),
+      isPrivate: meal.isPrivate !== false,
       image: meal.image,
       dietaryTags: allowedDietaryTags(meal.dietaryTags),
     };
+    imageSelectionId += 1;
+    imageProcessing = false;
     imageFile = undefined;
     imagePreview = meal.image;
     imageFromImport = false;
@@ -535,6 +561,7 @@
 
   function handleGlobalKeydown(event: KeyboardEvent) {
     if (event.key !== "Escape") return;
+    if (deleteDialog?.open) return;
     showNotificationMenu = false;
     showFilterMenu = false;
     showMobileNav = false;
@@ -543,93 +570,118 @@
     showCircleModal = false;
   }
 
-  const groups = $derived.by(() => {
-    const filtered = meals
-      .filter((meal) => {
-        const search = searchTerm.trim().toLowerCase();
-        const matchesSearch =
-          !search ||
-          meal.name.toLowerCase().includes(search) ||
-          meal.circle.toLowerCase().includes(search);
-        const matchesCircle =
-          filterCircle === "all" ||
-          (filterCircle === "__none__"
-            ? !meal.circle
-            : !meal.circle || meal.circle === filterCircle);
-        const matchesYear =
-          filterYear === "all" || meal.date.startsWith(filterYear);
-        const matchesOwner =
-          activeView !== "meals" ||
-          !appwriteConfigured ||
-          meal.id.startsWith("local-") ||
-          meal.ownerId === currentUser?.$id;
-        return matchesSearch && matchesCircle && matchesYear && matchesOwner;
-      })
-      .sort((a, b) =>
-        archiveSort === "date"
-          ? new Date(b.date).getTime() - new Date(a.date).getTime()
-          : average(b.ratings) - average(a.ratings) ||
-            b.ratings.length - a.ratings.length,
-      );
-    const result: {
-      key: string;
-      year: string;
-      month: string;
-      meals: Meal[];
-    }[] = [];
-    filtered.forEach((meal) => {
-      const date = new Date(`${meal.date}T12:00:00`);
-      const year = date.toLocaleDateString(
-        language === "de" ? "de-DE" : "en-US",
-        { year: "numeric" },
-      );
-      const month = date.toLocaleDateString(
-        language === "de" ? "de-DE" : "en-US",
-        { month: "long" },
-      );
-      const key = `${year}-${month}`;
-      const existing = result.find((group) => group.key === key);
-      if (existing) existing.meals.push(meal);
-      else result.push({ key, year, month, meals: [meal] });
-    });
-    return result;
+  function byNewest(a: Meal, b: Meal) {
+    return b.date.localeCompare(a.date);
+  }
+
+  function byHighestRating(a: Meal, b: Meal) {
+    return average(b.ratings) - average(a.ratings) ||
+      b.ratings.length - a.ratings.length ||
+      byNewest(a, b);
+  }
+
+  function mealMatchesSearch(meal: Meal) {
+    const search = searchTerm.trim().toLocaleLowerCase();
+    return !search || [meal.name, ...mealGroupLabels(meal), meal.addedBy].some(
+      (value) => value.toLocaleLowerCase().includes(search),
+    );
+  }
+
+  function isInGroup(meal: Meal, circle: Circle) {
+    if (meal.groupIds) return meal.groupIds.includes(circle.id);
+    return meal.groupId ? meal.groupId === circle.id : meal.circle === circle.name;
+  }
+
+  function groupMealsByMonth(sortedMeals: Meal[]) {
+    const months = new Map<string, { key: string; year: string; month: string; meals: Meal[] }>();
+    const monthFormat = new Intl.DateTimeFormat(language, { month: "long" });
+    for (const meal of sortedMeals) {
+      const key = meal.date.slice(0, 7);
+      const existing = months.get(key);
+      if (existing) {
+        existing.meals.push(meal);
+        continue;
+      }
+      months.set(key, {
+        key,
+        year: meal.date.slice(0, 4),
+        month: monthFormat.format(new Date(`${meal.date}T12:00:00`)),
+        meals: [meal],
+      });
+    }
+    return [...months.values()];
+  }
+
+  const ownMeals = $derived(
+    meals.filter((meal) => !appwriteConfigured || meal.ownerId === currentUser?.$id),
+  );
+  const discoverableMeals = $derived(
+    meals.filter((meal) => appwriteConfigured
+      ? meal.isPrivate === false && !meal.id.startsWith("local-")
+      : meal.isPrivate !== true,
+    ),
+  );
+  const recentGroups = $derived(groupMealsByMonth([...discoverableMeals].sort(byNewest).slice(0, 8)));
+  const topRecipes = $derived(
+    discoverableMeals.filter((meal) => meal.ratings.length).sort(byHighestRating),
+  );
+  const rankedRecipes = $derived(topRecipes.filter((meal) => {
+    if (!mealMatchesSearch(meal)) return false;
+    if (rankedDietaryFilter !== "all") {
+      const tags = allowedDietaryTags(meal.dietaryTags);
+      if (rankedDietaryFilter === "none" ? tags.length > 0 : !tags.includes(rankedDietaryFilter))
+        return false;
+    }
+    if (rankedCategoryFilter === "all") return true;
+    return parseRecipe(meal.recipe)?.foodCategory === rankedCategoryFilter;
+  }));
+  const rankedFiltersActive = $derived(
+    rankedDietaryFilter !== "all" || rankedCategoryFilter !== "all",
+  );
+
+  const archiveSource = $derived.by(() => {
+    if (activeView === "group") {
+      return selectedGroup ? meals.filter((meal) => isInGroup(meal, selectedGroup)) : [];
+    }
+    if (activeView === "recipes") return discoverableMeals;
+    return ownMeals;
   });
 
-  const topMeals = $derived(
-    [...meals]
-      .sort(
-        (a, b) =>
-          average(b.ratings) - average(a.ratings) ||
-          b.ratings.length - a.ratings.length,
-      )
-      .slice(0, 5),
-  );
+  const archiveGroupFilter = $derived(circles.find((circle) => circle.id === filterCircle));
 
-  const totalRatings = $derived(
-    meals.reduce((sum, meal) => sum + meal.ratings.length, 0),
+  const archiveMeals = $derived(
+    archiveSource.filter((meal) =>
+      mealMatchesSearch(meal) &&
+      (activeView !== "meals" || filterCircle === "all" ||
+        Boolean(archiveGroupFilter && isInGroup(meal, archiveGroupFilter))) &&
+      (filterYear === "all" || meal.date.startsWith(filterYear)),
+    ).sort(
+      archiveSort === "date" ? byNewest : archiveSort === "rating" ? byHighestRating :
+        (a, b) => a.name.localeCompare(b.name, language),
+    ),
   );
-  const overallAverage = $derived(
-    meals.length
-      ? (
-          meals.reduce((sum, meal) => sum + average(meal.ratings), 0) /
-          meals.length
-        ).toFixed(1)
-      : "0.0",
+  const archiveGroups = $derived(
+    archiveSort === "date" ? groupMealsByMonth(archiveMeals) : [],
   );
-  const latestMeal = $derived(meals[0] ?? null);
   const years = $derived(
-    [...new Set(meals.map((meal) => meal.date.slice(0, 4)))].sort().reverse(),
+    [...new Set(archiveSource.map((meal) => meal.date.slice(0, 4)))].sort().reverse(),
   );
-  const myMealCount = $derived(
-    meals.filter(
-      (meal) =>
-        !appwriteConfigured ||
-        meal.id.startsWith("local-") ||
-        meal.ownerId === currentUser?.$id,
-    ).length,
+  const visibleRatings = $derived(discoverableMeals.flatMap((meal) => meal.ratings));
+  const currentYear = String(new Date().getFullYear());
+  const mealsThisYear = $derived(discoverableMeals.filter((meal) => meal.date.startsWith(currentYear)).length);
+  const viewLabel = $derived(
+    activeView === "group"
+      ? selectedGroup?.name ?? t("circles")
+      : t(navItems.find((item) => item.id === activeView)?.key ?? "overview"),
   );
+  const viewDescription = $derived.by(() => {
+    if (activeView === "group") return t("groupMealsDescription", { group: selectedGroup?.name ?? "" });
+    if (activeView === "recipes") return t("allRecipesDescription");
+    if (activeView === "top") return t("topRatedDescription");
+    return t(activeView === "overview" ? "overviewDescription" : "mealsDescription");
+  });
 
-  const displayName = $derived(currentUser?.name || t("tableGuest"));
+  const displayName = $derived(currentUser?.name || t("guest"));
   const displayInitials = $derived(
     currentUser?.name
       ? currentUser.name
@@ -647,14 +699,89 @@
       : 0;
   }
 
-  function groupLabel(name: string) {
-    return name || t("noGroup");
+  function mealGroupLabels(meal: Meal) {
+    return circles.filter((circle) => isInGroup(meal, circle)).map((circle) => circle.name);
   }
+
+  function mergeMealRatings(mealId: string, ratings: Rating[], userId: string | undefined) {
+    const localRating = storedLocalRatings[mealId];
+    if (!localRating || localRating.ownerId !== userId) {
+      return ratings.map((rating) => ({
+        ...rating,
+        isCurrentUser: rating.ownerId === userId,
+      }));
+    }
+
+    return [
+      ...ratings.filter((rating) => rating.ownerId !== userId),
+      { ...localRating, isCurrentUser: true },
+    ];
+  }
+
+  $effect(() => {
+    const mealId = selectedMealId;
+    const userId = currentUser?.$id;
+    if (!dataConfigured || !userId || !mealId || mealId.startsWith("local-"))
+      return;
+
+    let active = true;
+    let pending = false;
+    const refreshRatings = async () => {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const remoteRatings = await listAppwriteRatings(mealId);
+        if (!active || selectedMeal?.id !== mealId || currentUser?.$id !== userId)
+          return;
+        const ratings = mergeMealRatings(mealId, remoteRatings, userId);
+        meals = meals.map((meal) =>
+          meal.id === mealId ? { ...meal, ratings } : meal,
+        );
+        selectedMeal = { ...selectedMeal, ratings };
+      } catch (error) {
+        const requestError = error as { status?: number; code?: number } | null;
+        const status = requestError?.status ?? requestError?.code;
+        if (active && currentUser?.$id === userId && (status === 403 || status === 404)) {
+          meals = meals.filter((meal) => meal.id !== mealId);
+          if (selectedMeal?.id === mealId) selectedMeal = null;
+        }
+      } finally {
+        pending = false;
+      }
+    };
+
+    void refreshRatings();
+    const timer = window.setInterval(refreshRatings, 8000);
+    document.addEventListener("visibilitychange", refreshRatings);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshRatings);
+    };
+  });
 
   function starFill(value: number, index: number) {
     if (value >= index + 1) return "full";
     if (value >= index + 0.5) return "half";
     return "empty";
+  }
+
+  function ratingBreakdown(ratings: Rating[]) {
+    const counts = new Map<number, number>();
+    for (const { value } of ratings) {
+      counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+    return Array.from({ length: 10 }, (_, index) => {
+      const score = (index + 1) / 2;
+      return { score, count: counts.get(score) ?? 0 };
+    });
+  }
+
+  function formatRating(value: number, minimumFractionDigits = 0) {
+    return value.toLocaleString(language === "de" ? "de-DE" : "en-US", {
+      minimumFractionDigits,
+      maximumFractionDigits: 1,
+    });
   }
 
   function formatDate(dateString: string) {
@@ -668,8 +795,18 @@
     );
   }
 
-  function setView(view: "overview" | "meals" | "top") {
+  function setView(view: View, groupId: string | null = null) {
     activeView = view;
+    selectedGroupId = groupId;
+    filterCircle = "all";
+    filterYear = "all";
+    archiveSort = "date";
+    rankedDietaryFilter = "all";
+    rankedCategoryFilter = "all";
+    searchTerm = "";
+    showFilterMenu = false;
+    showMealMenu = false;
+    selectedMeal = null;
     showMobileNav = false;
     showMobileSearch = false;
   }
@@ -691,14 +828,6 @@
       Number.isFinite(recipePortions) && recipePortions > 0
         ? recipePortions
         : 2;
-  }
-
-  function ownRatingFor(meal: Meal) {
-    return (
-      meal.ratings.find(
-        (rating) => rating.isCurrentUser || rating.ownerId === currentUser?.$id,
-      )?.value ?? 0
-    );
   }
 
   async function openCircleModal(circle?: Circle) {
@@ -845,14 +974,7 @@
       meals = storedLocalMeals.filter(
         (meal) => !currentUser || meal.ownerId === currentUser.$id,
       );
-      selectedMeal = meals[0] ?? null;
-      syncRecipePortionView(selectedMeal);
-      ratingDraft = selectedMeal ? ownRatingFor(selectedMeal) : 0;
-      reviewDraft =
-        selectedMeal?.ratings.find(
-          (rating) =>
-            rating.isCurrentUser || rating.ownerId === currentUser?.$id,
-        )?.review ?? "";
+      if (selectedMeal) selectedMeal = meals.find((meal) => meal.id === selectedMealId) ?? null;
       return;
     }
 
@@ -860,12 +982,10 @@
     let liveCircles: Circle[] = [];
     let liveMeals: Meal[] = [];
     let loadError: unknown = null;
-    let circlesLoadSucceeded = false;
     try {
       liveCircles = currentUser
         ? await listAppwriteCircles(currentUser.$id)
         : [];
-      circlesLoadSucceeded = true;
     } catch (error) {
       loadError = error;
     }
@@ -873,7 +993,7 @@
       liveMeals = currentUser
         ? await listAppwriteMeals(
             currentUser.$id,
-            liveCircles.map((circle) => circle.name),
+            liveCircles,
           )
         : [];
     } catch (error) {
@@ -892,56 +1012,10 @@
       dietaryTags: allowedDietaryTags(
         storedDietaryTags[meal.id] ?? meal.dietaryTags,
       ),
-      ratings: [
-        ...meal.ratings
-          .filter((rating) => rating.ownerId !== currentUser?.$id)
-          .map((rating) => ({
-            ...rating,
-            isCurrentUser: rating.ownerId === currentUser?.$id,
-          })),
-        ...(storedLocalRatings[meal.id]
-          ? [{ ...storedLocalRatings[meal.id], isCurrentUser: true }]
-          : meal.ratings
-              .filter((rating) => rating.ownerId === currentUser?.$id)
-              .map((rating) => ({ ...rating, isCurrentUser: true }))),
-      ],
+      ratings: mergeMealRatings(meal.id, meal.ratings, currentUser?.$id),
     }));
 
-    // A deleted group must not come back as a derived group from an old meal
-    // row. When the group list loaded successfully, clear orphaned group
-    // assignments on meals owned by the current user while preserving the meal.
-    if (circlesLoadSucceeded && currentUser) {
-      const ownerId = currentUser.$id;
-      const knownGroupNames = new Set(liveCircles.map((circle) => circle.name));
-      const orphaned = meals.filter(
-        (meal) =>
-          meal.ownerId === ownerId &&
-          meal.circle &&
-          !knownGroupNames.has(meal.circle) &&
-          !meal.id.startsWith("local-"),
-      );
-      if (orphaned.length) {
-        await Promise.all(
-          orphaned.map((meal) =>
-            updateAppwriteMeal(meal.id, ownerId, { circle: "" }).catch(
-              () => null,
-            ),
-          ),
-        );
-        meals = meals.map((meal) =>
-          orphaned.some((item) => item.id === meal.id)
-            ? { ...meal, circle: "" }
-            : meal,
-        );
-      }
-    }
-    selectedMeal = meals[0] ?? null;
-    syncRecipePortionView(selectedMeal);
-    ratingDraft = selectedMeal ? ownRatingFor(selectedMeal) : 0;
-    reviewDraft =
-      selectedMeal?.ratings.find(
-        (rating) => rating.isCurrentUser || rating.ownerId === currentUser?.$id,
-      )?.review ?? "";
+    if (selectedMeal) selectedMeal = meals.find((meal) => meal.id === selectedMealId) ?? null;
     await hydrateCircles(liveCircles);
     if (loadError && meals.length === 0 && circles.length === 0) {
       toast(`${t("couldNotLoad")}: ${errorMessage(loadError, "")}`);
@@ -951,16 +1025,6 @@
 
   async function loadUserMeals() {
     if (!currentUser) return;
-    if (permissionMigrationUserId !== currentUser.$id) {
-      try {
-        await migrateOwnedMealPermissions(currentUser.$id);
-        permissionMigrationUserId = currentUser.$id;
-      } catch (error) {
-        toast(
-          `${t("mealPermissionMigrationFailed")}: ${errorMessage(error, "")}`,
-        );
-      }
-    }
     await hydrateMeals();
   }
 
@@ -989,9 +1053,6 @@
           })),
         ...derived.filter((circle) => !deleted.has(circle.name)),
       ];
-      newMeal.circle = circles.some((circle) => circle.name === newMeal.circle)
-        ? newMeal.circle
-        : "";
       return;
     }
     const userId = currentUser.$id;
@@ -1019,12 +1080,8 @@
         ...circle,
         mealCount: circleMealCount(circle.name),
       }));
-      newMeal.circle = circles.some((circle) => circle.name === newMeal.circle)
-        ? newMeal.circle
-        : "";
     } catch {
       circles = [];
-      newMeal.circle = "";
     }
   }
 
@@ -1065,7 +1122,6 @@
       showAddModal = false;
       editingMeal = null;
       await setProfileImage();
-      permissionMigrationUserId = "";
       meals = appwriteConfigured ? [] : seedMeals;
       circles = appwriteConfigured ? [] : demoCircles;
       selectedMeal = null;
@@ -1073,7 +1129,7 @@
       reviewDraft = "";
       userProfile = null;
       notifications = [];
-      activeView = "overview";
+      setView("overview");
     }
   }
 
@@ -1132,7 +1188,6 @@
               ),
             },
       );
-      newMeal.circle = circles[0]?.name ?? "";
       return;
     }
     currentUser = await getCurrentUser();
@@ -1170,17 +1225,25 @@
     }
   }
 
-  function resetForm() {
-    newMeal = {
+  function newRecipeDraft(groupIds: string[] = []): NewMeal {
+    return {
       name: "",
       date: new Date().toISOString().slice(0, 10),
       recipe: "",
       recipeData: emptyRecipe(),
       note: "",
-      circle: circles[0]?.name ?? "",
+      groupIds,
+      isPrivate: false,
       image: "",
       dietaryTags: [],
     };
+  }
+
+  function resetForm() {
+    const groups = dataConfigured && currentUser
+      ? circles.filter((group) => !/^(local|derived)-/.test(group.id))
+      : circles;
+    newMeal = newRecipeDraft(groups.map((group) => group.id));
     imageSelectionId += 1;
     imageFile = undefined;
     imagePreview = "";
@@ -1384,7 +1447,10 @@
     newMeal.name = meal.name;
     newMeal.recipeData = recipe;
     lastImportedRecipeName = meal.name;
-    newMeal.circle = "";
+    if (meal.isPrivate) {
+      newMeal.isPrivate = true;
+      newMeal.groupIds = [];
+    }
     recipeImport = { kind: "review", reviewPortions: false };
     recipeImportOpen = true;
     reviseRecipeDraft("veganize");
@@ -1481,8 +1547,9 @@
       toast(t("cannotEditMeal"));
       return;
     }
-    mealBusy = true;
+    mealSavePhase = "saving-meal";
     const recipeValue =
+      newMeal.recipeData.foodCategory ||
       newMeal.recipeData.ingredients.length ||
       newMeal.recipeData.steps.some((step) => step.instructions.trim()) ||
       newMeal.recipeData.source?.trim()
@@ -1498,6 +1565,10 @@
           })
         : newMeal.recipe.trim();
 
+    const assignedGroups = circles.filter((circle) => newMeal.groupIds.includes(circle.id));
+    const groupIds = assignedGroups.map((group) => group.id);
+    const remoteGroupIds = groupIds.filter((id) => !/^(local|derived)-/.test(id));
+    const circle = newMeal.isPrivate ? assignedGroups[0]?.name ?? "" : "";
     try {
       if (editingMeal) {
         const updated: Meal = {
@@ -1506,7 +1577,9 @@
           date: newMeal.date,
           recipe: recipeValue,
           note: newMeal.note.trim(),
-          circle: newMeal.circle,
+          circle,
+          groupIds,
+          isPrivate: newMeal.isPrivate,
           dietaryTags: [...newMeal.dietaryTags],
           image: imagePreview || editingMeal.image,
         };
@@ -1516,12 +1589,6 @@
             currentUser &&
             !editingMeal.id.startsWith("local-")
           ) {
-            const groupTeamId = circles.find(
-              (circle) =>
-                circle.name === updated.circle &&
-                !circle.id.startsWith("derived-") &&
-                !circle.id.startsWith("local-"),
-            )?.id;
             await updateAppwriteMeal(
               editingMeal.id,
               currentUser.$id,
@@ -1531,17 +1598,16 @@
                 recipe: updated.recipe,
                 note: updated.note,
                 circle: updated.circle,
+                groupIds: remoteGroupIds,
+                isPrivate: updated.isPrivate,
                 dietaryTags: updated.dietaryTags,
               },
               imageFile,
-              groupTeamId,
+              (phase) => (mealSavePhase = phase),
             );
           }
-          meals = meals.map((meal) =>
-            meal.id === updated.id ? updated : meal,
-          );
-          selectedMeal = updated;
-          syncRecipePortionView(updated);
+          meals = meals.map((meal) => meal.id === updated.id ? updated : meal);
+          viewSavedMeal(updated);
           storedLocalMeals = storedLocalMeals.map((meal) =>
             meal.id === updated.id ? updated : meal,
           );
@@ -1575,29 +1641,25 @@
           "https://images.unsplash.com/photo-1547592180-85f173990554?auto=format&fit=crop&w=1200&q=88",
         recipe: recipeValue,
         note: newMeal.note.trim(),
-        circle: newMeal.circle,
+        circle,
+        groupIds,
+        isPrivate: newMeal.isPrivate,
         addedBy: displayName,
         accent: "#287344",
         ownerId: currentUser?.$id,
         dietaryTags: [...newMeal.dietaryTags],
         ratings: [],
       };
-      if (dataConfigured && currentUser) {
+      if (dataConfigured && currentUser && remoteGroupIds.length === groupIds.length) {
         let created: Awaited<ReturnType<typeof createAppwriteMeal>>;
         try {
-          const groupTeamId = circles.find(
-            (circle) =>
-              circle.name === meal.circle &&
-              !circle.id.startsWith("derived-") &&
-              !circle.id.startsWith("local-"),
-          )?.id;
           created = await createAppwriteMeal(
-            meal,
+            { ...meal, groupIds: remoteGroupIds },
             currentUser.$id,
             imageFile,
-            groupTeamId,
+            (phase) => (mealSavePhase = phase),
           );
-          if (!created) throw new Error(t("couldNotLoad"));
+          if (!created) throw new Error(t("mealCreateFailed"));
         } catch (error) {
           const localMeal = { ...meal, id: `local-${Date.now()}` };
           storedLocalMeals = [localMeal, ...storedLocalMeals];
@@ -1606,11 +1668,9 @@
             JSON.stringify(storedLocalMeals),
           );
           meals = [localMeal, ...meals];
-          selectedMeal = localMeal;
-          syncRecipePortionView(localMeal);
-          clearRecipeImport();
+          viewSavedMeal(localMeal);
           showAddModal = false;
-          activeView = "meals";
+          clearRecipeImport();
           toast(`${t("savedLocally")}: ${errorMessage(error, "")}`);
           return;
         }
@@ -1623,6 +1683,7 @@
           "table-talk-dietary-tags",
           JSON.stringify(storedDietaryTags),
         );
+        mealSavePhase = "refreshing-meals";
         await hydrateMeals();
       } else {
         storedLocalMeals = [meal, ...storedLocalMeals];
@@ -1632,15 +1693,19 @@
         );
       }
       meals = [meal, ...meals.filter((existing) => existing.id !== meal.id)];
-      selectedMeal = meal;
-      syncRecipePortionView(meal);
-      clearRecipeImport();
+      viewSavedMeal(meal);
       showAddModal = false;
-      activeView = "meals";
+      clearRecipeImport();
       toast(t("mealAdded"));
     } finally {
-      mealBusy = false;
+      mealSavePhase = null;
     }
+  }
+
+  function viewSavedMeal(meal: Meal) {
+    if (activeView !== "group" || !selectedGroup || !isInGroup(meal, selectedGroup))
+      setView("meals");
+    selectMeal(meal);
   }
 
   async function saveCircle() {
@@ -1650,17 +1715,17 @@
     let inviteSent = false;
     try {
       if (editingCircle) {
-        const previousName = editingCircle.name;
-        const updated = { ...editingCircle, name, color: circleForm.color };
+        const previousCircle = editingCircle;
+        const updated = { ...previousCircle, name, color: circleForm.color };
         circles = circles.map((circle) =>
           circle.id === editingCircle?.id ? updated : circle,
         );
-        meals = meals.map((meal) =>
-          meal.circle === previousName ? { ...meal, circle: name } : meal,
-        );
-        storedLocalMeals = storedLocalMeals.map((meal) =>
-          meal.circle === previousName ? { ...meal, circle: name } : meal,
-        );
+        const renameLegacyGroup = (meal: Meal): Meal =>
+          meal.circle === previousCircle.name && isInGroup(meal, previousCircle)
+            ? { ...meal, circle: name }
+            : meal;
+        meals = meals.map(renameLegacyGroup);
+        storedLocalMeals = storedLocalMeals.map(renameLegacyGroup);
         localStorage.setItem(
           "table-talk-meals",
           JSON.stringify(storedLocalMeals),
@@ -1678,7 +1743,6 @@
           ownerId &&
           !editingCircle.id.startsWith("derived-")
         ) {
-          const groupTeamId = editingCircle.id;
           await updateAppwriteCircle(editingCircle.id, ownerId, {
             name,
             color: circleForm.color,
@@ -1692,26 +1756,7 @@
             );
             inviteSent = true;
           }
-          await Promise.all(
-            meals
-              .filter(
-                (meal) =>
-                  meal.circle === name &&
-                  meal.ownerId === ownerId &&
-                  !meal.id.startsWith("local-"),
-              )
-              .map((meal) =>
-                updateAppwriteMeal(
-                  meal.id,
-                  ownerId,
-                  { circle: name },
-                  undefined,
-                  groupTeamId,
-                ),
-              ),
-          );
         }
-        if (newMeal.circle === previousName) newMeal.circle = name;
         toast(inviteSent ? t("inviteSent") : t("circleUpdated"));
       } else {
         const optimistic: Circle = {
@@ -1731,7 +1776,6 @@
           (deletedName) => deletedName !== name,
         );
         persistDeletedCircleNames();
-        newMeal.circle = newMeal.circle || name;
         if (circlesConfigured && currentUser) {
           const created = await createAppwriteCircle(
             { name, color: circleForm.color },
@@ -1778,14 +1822,29 @@
     }
   }
 
+  async function openDeleteDialog(target: DeleteTarget, trigger: HTMLButtonElement) {
+    if (deleteBusy || deleteDialog?.open) return;
+    trigger.focus();
+    deleteTarget = target;
+    deleteError = "";
+    await tick();
+    deleteDialog?.showModal();
+  }
+
+  function confirmDeletion() {
+    if (!deleteTarget || deleteBusy) return;
+    if (deleteTarget.kind === "group") return removeCircle(deleteTarget.item);
+    return removeMeal(deleteTarget.item);
+  }
+
   async function removeCircle(circle: Circle) {
+    if (circleBusy) return;
+    deleteError = "";
     if (appwriteConfigured && circle.ownerId !== currentUser?.$id) {
-      toast(t("cannotDeleteCircle"));
+      deleteError = t("cannotDeleteCircle");
       return;
     }
-    if (!confirm(t("confirmDeleteCircle", { name: circle.name }))) return;
     circleBusy = true;
-    const affected = meals.filter((meal) => meal.circle === circle.name);
     let cleanupError: unknown = null;
     try {
       const ownerId = currentUser?.$id;
@@ -1795,18 +1854,22 @@
         !circle.id.startsWith("derived-") &&
         !circle.id.startsWith("local-")
       ) {
-        await unassignAppwriteMealsFromGroup(circle.name, ownerId);
+        await unassignAppwriteMealsFromGroup(circle.id);
         const deletion = await deleteAppwriteCircle(circle.id, ownerId);
         cleanupError = deletion?.cleanupError ?? null;
       }
-      meals = meals.map((meal) =>
-        meal.circle === circle.name ? { ...meal, circle: "" } : meal,
+      const removeGroup = (meal: Meal): Meal => {
+        if (!isInGroup(meal, circle)) return meal;
+        const groupIds = (meal.groupIds ?? []).filter((id) => id !== circle.id);
+        const firstGroup = circles.find((group) => group.id === groupIds[0]);
+        return { ...meal, circle: firstGroup?.name ?? "", groupIds, groupId: undefined };
+      };
+      meals = meals.map(removeGroup).filter((meal) =>
+        !appwriteConfigured || meal.isPrivate === false || meal.ownerId === ownerId ||
+        circles.some((group) => group.id !== circle.id && isInGroup(meal, group)),
       );
-      if (selectedMeal?.circle === circle.name)
-        selectedMeal = { ...selectedMeal, circle: "" };
-      storedLocalMeals = storedLocalMeals.map((meal) =>
-        meal.circle === circle.name ? { ...meal, circle: "" } : meal,
-      );
+      if (selectedMeal) selectedMeal = meals.find((meal) => meal.id === selectedMealId) ?? null;
+      storedLocalMeals = storedLocalMeals.map(removeGroup);
       localStorage.setItem(
         "table-talk-meals",
         JSON.stringify(storedLocalMeals),
@@ -1821,8 +1884,10 @@
         "table-talk-circles",
         JSON.stringify(storedLocalCircles),
       );
-      if (filterCircle === circle.name) filterCircle = "all";
-      if (newMeal.circle === circle.name) newMeal.circle = "";
+      if (filterCircle === circle.id) filterCircle = "all";
+      if (selectedGroupId === circle.id) setView("meals");
+      newMeal.groupIds = newMeal.groupIds.filter((id) => id !== circle.id);
+      deleteDialog?.close();
       showCircleModal = false;
       editingCircle = null;
       toast(
@@ -1831,7 +1896,7 @@
           : t("circleDeleted"),
       );
     } catch (error) {
-      toast(errorMessage(error, t("cannotDeleteCircle")));
+      deleteError = errorMessage(error, t("cannotDeleteCircle"));
       await hydrateMeals();
     } finally {
       circleBusy = false;
@@ -1846,19 +1911,20 @@
     toast(savedMealIds.includes(meal.id) ? t("mealSaved") : t("mealNote"));
   }
 
-  async function removeMeal() {
-    if (!selectedMeal || !canManageMeal(selectedMeal)) {
-      toast(t("cannotDeleteMeal"));
+  async function removeMeal(removed: Meal) {
+    if (mealDeleteBusy) return;
+    deleteError = "";
+    if (!canManageMeal(removed)) {
+      deleteError = t("cannotDeleteMeal");
       return;
     }
-    if (!confirm(t("confirmDeleteMeal"))) return;
-    const removed = selectedMeal;
+    mealDeleteBusy = true;
     try {
       if (dataConfigured && currentUser) {
         if (!removed.id.startsWith("local-")) {
           if (!currentUser) throw new Error(t("cannotDeleteMeal"));
           const deleted = await deleteAppwriteMeal(removed.id, currentUser.$id);
-          if (!deleted) throw new Error(t("couldNotLoad"));
+          if (!deleted) throw new Error(t("mealDeleteFailed"));
         }
       }
       meals = meals.filter((meal) => meal.id !== removed.id);
@@ -1880,15 +1946,19 @@
       );
       savedMealIds = savedMealIds.filter((id) => id !== removed.id);
       localStorage.setItem("table-talk-saved", JSON.stringify(savedMealIds));
-      selectedMeal = null;
+      deleteDialog?.close();
+      showMealMenu = false;
+      if (selectedMeal?.id === removed.id) selectedMeal = null;
       toast(t("mealDeleted"));
     } catch (error) {
-      toast(errorMessage(error, t("cannotDeleteCircle")));
+      deleteError = errorMessage(error, t("mealDeleteFailed"));
+    } finally {
+      mealDeleteBusy = false;
     }
   }
 
   async function saveRating() {
-    if (!selectedMeal || ratingDraft === 0) return;
+    if (!selectedMeal || ratingDraft === 0 || ratingSaving) return;
     const updatedRatings = selectedMeal.ratings.filter(
       (rating) => !rating.isCurrentUser,
     );
@@ -1919,24 +1989,29 @@
       meal.id === updatedMeal.id ? updatedMeal : meal,
     );
     localStorage.setItem("table-talk-meals", JSON.stringify(storedLocalMeals));
-    toast(t("ratingSaved"));
-    if (dataConfigured && currentUser) {
+    if (dataConfigured && currentUser && !updatedMeal.id.startsWith("local-")) {
+      ratingSaving = true;
       try {
-        const groupTeamId = circles.find(
-          (circle) =>
-            circle.name === updatedMeal.circle &&
-            !circle.id.startsWith("derived-") &&
-            !circle.id.startsWith("local-"),
-        )?.id;
-        await upsertAppwriteRating(
+        const savedRating = await upsertAppwriteRating(
           updatedMeal.id,
           rating,
           currentUser.$id,
-          groupTeamId,
+          updatedMeal.groupIds,
         );
+        if (!savedRating) {
+          toast(t("ratingSavedLocally"));
+        } else if (rating.review && savedRating.review !== rating.review) {
+          toast(t("reviewSavedLocally"));
+        } else {
+          toast(t("ratingSaved"));
+        }
       } catch (error) {
         toast(`${t("ratingSavedLocally")}: ${errorMessage(error, "")}`);
+      } finally {
+        ratingSaving = false;
       }
+    } else {
+      toast(t(appwriteConfigured ? "ratingSavedLocally" : "ratingSaved"));
     }
   }
 
@@ -1971,6 +2046,94 @@
   onkeydown={handleGlobalKeydown}
 />
 
+{#snippet mealTags(meal: Meal, variant: "detail" | "card" | "compact", foodCategory?: FoodCategory)}
+  {@const tags = allowedDietaryTags(meal.dietaryTags)}
+  {#if foodCategory || tags.length}
+    <div
+      class:meal-dietary-tags={variant === "detail"}
+      class:card-tags={variant !== "detail"}
+      class:compact={variant === "compact"}
+    >
+      {#if foodCategory}
+        <span class:dietary-tag={variant === "detail"} class="food-category-tag">
+          {t(`foodCategory_${foodCategory}`)}
+        </span>
+      {/if}
+      {#each dietaryTagOptions as option (option.value)}
+        {#if tags.includes(option.value)}
+          <span class:dietary-tag={variant === "detail"}>{t(option.key)}</span>
+        {/if}
+      {/each}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet archiveCard(meal: Meal)}
+  <button
+      class="archive-card"
+      onclick={() => selectMeal(meal)}
+      ><div class="archive-image">
+        <MealImage src={meal.image} alt={meal.name} /><span
+          class="archive-date">{formatDate(meal.date)}</span
+        ><span
+          class="archive-heart"
+          role="button"
+          tabindex="0"
+          aria-label={savedMealIds.includes(meal.id)
+            ? t("removeSavedMeal")
+            : t("saveMeal")}
+          onclick={(event) => {
+            event.stopPropagation();
+            toggleSavedMeal(meal);
+          }}
+          onkeydown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              event.stopPropagation();
+              toggleSavedMeal(meal);
+            }
+          }}
+          >{#if savedMealIds.includes(meal.id)}<Heart
+              size={14}
+              fill="currentColor"
+            />{:else}<Heart size={14} />{/if}</span
+        >
+      </div>
+      <div class="archive-card-content">
+        <div class="archive-title-row">
+          <h3>{meal.name}</h3>
+          <div class="archive-rating">
+            <Star size={13} fill="currentColor" />{average(
+              meal.ratings,
+            ).toFixed(1)}
+          </div>
+        </div>
+        <p>{mealNote(meal.note)}</p>
+        {@render mealTags(meal, "card", parseRecipe(meal.recipe)?.foodCategory)}
+        <span class="archive-meta"
+          >{#if mealGroupLabels(meal).length}{mealGroupLabels(meal).join(", ")} <i>·</i>{/if}
+          {t("ratingCount", {
+            count: meal.ratings.length,
+          })}</span
+        >
+      </div></button
+    >
+{/snippet}
+
+{#snippet readOnlyStars(value: number, size: number)}
+  {#each [0, 1, 2, 3, 4] as index}
+    {@const fill = starFill(value, index)}
+    <Star
+      {size}
+      fill={fill === "full"
+        ? "currentColor"
+        : fill === "half"
+          ? "url(#meal-rating-half-fill)"
+          : "none"}
+    />
+  {/each}
+{/snippet}
+
 <svelte:head>
   <title>{t("pageTitle")}</title>
   <meta name="description" content={t("appDescription")} />
@@ -1980,7 +2143,7 @@
   <div class="auth-shell auth-loading">
     <div class="auth-card">
       <div class="brand-mark"><Utensils size={19} strokeWidth={2.2} /></div>
-      <h1>{t("openingTable")}</h1>
+      <h1>{t("loadingAccount")}</h1>
       <p>{t("checkingSession")}</p>
     </div>
   </div>
@@ -1999,15 +2162,17 @@
           <span class="eyebrow"
             ><Sparkles size={14} /> {t("placeForGoodStuff")}</span
           >
-          <h1>{t("keepGoodStuff")}<br /><em>{t("onTheTable")}</em></h1>
+          <h1>{t("mealsHeadingLine")}<br /><em>{t("ratingsHeading")}</em></h1>
           <p>{t("authVisualCopy")}</p>
         </div>
-        <div class="auth-visual-note"><span>✦</span> {t("privateToTable")}</div>
+        <div class="auth-visual-note"><span>✦</span> {t("privateGroups")}</div>
       </div>
       <div class="auth-form-panel">
         <div class="auth-form-heading">
           <span class="eyebrow muted">{t("welcomeBack")}</span>
-          <h2>{authMode === "login" ? t("comeOnIn") : t("setYourTable")}</h2>
+          <h2>
+            {authMode === "login" ? t("comeOnIn") : t("createAccountHeading")}
+          </h2>
           <p>
             {authMode === "login" ? t("authLoginCopy") : t("authSignupCopy")}
           </p>
@@ -2067,7 +2232,7 @@
             type="submit"
             disabled={authBusy}
             >{authBusy
-              ? t("opening")
+              ? t(authMode === "login" ? "signingIn" : "creatingAccount")
               : authMode === "login"
                 ? t("signIn")
                 : t("createAccount")}<ArrowUpRight size={16} /></button
@@ -2080,7 +2245,7 @@
             authError = "";
           }}
           >{authMode === "login"
-            ? t("newToTableTalk")
+            ? t("switchToSignup")
             : t("alreadyAccount")}</button
         >
       </div>
@@ -2136,12 +2301,13 @@
           {@const NavIcon = item.icon}
           <button
             class:active={activeView === item.id}
+            aria-current={activeView === item.id ? "page" : undefined}
             class="nav-item"
             onclick={() => setView(item.id)}
           >
             <NavIcon size={18} strokeWidth={1.9} />
             <span>{t(item.key)}</span>
-            {#if item.id === "meals"}<span class="nav-count">{myMealCount}</span
+            {#if item.id === "meals"}<span class="nav-count">{ownMeals.length}</span
               >{/if}
           </button>
         {/each}
@@ -2152,15 +2318,13 @@
         {#each circles as circle}
           <div class="circle-row">
             <button
-              class:active={filterCircle === circle.name}
+              class:active={activeView === "group" && selectedGroupId === circle.id}
+              aria-current={activeView === "group" && selectedGroupId === circle.id ? "page" : undefined}
               class="circle-item"
-              onclick={() => {
-                filterCircle = circle.name;
-                activeView = "meals";
-              }}
+              onclick={() => setView("group", circle.id)}
               ><span class="circle-dot" style={`background: ${circle.color}`}
               ></span>{circle.name}
-              <span class="circle-count">{circleMealCount(circle.name)}</span
+              <span class="circle-count">{meals.filter((meal) => isInGroup(meal, circle)).length}</span>
               ></button
             >
             <button
@@ -2224,13 +2388,7 @@
           onclick={openMobileNavigation}><Menu size={22} /></button
         >
         <div class="breadcrumbs">
-          <span>RateMyPlate</span><ChevronRight size={14} /><strong
-            >{activeView === "top"
-              ? t("topRated")
-              : activeView === "meals"
-                ? t("myMeals")
-                : t("overview")}</strong
-          >
+          <span>RateMyPlate</span><ChevronRight size={14} /><strong>{viewLabel}</strong>
         </div>
         <div class="topbar-actions">
           <button
@@ -2246,8 +2404,8 @@
             <Search size={17} class="search-icon" />
             <input
               bind:this={searchInput}
-              aria-label={t("searchTable")}
-              placeholder={t("searchTable")}
+              aria-label={t("searchDishes")}
+              placeholder={t("searchDishes")}
               bind:value={searchTerm}
             />
           </div>
@@ -2289,17 +2447,9 @@
             <h1>
               {activeView === "overview"
                 ? t("goodEvening", { name: displayName.split(" ")[0] })
-                : activeView === "top"
-                  ? t("topRatedHeading")
-                  : t("mealsHeading")}
+                : viewLabel}
             </h1>
-            <p>
-              {activeView === "overview"
-                ? t("overviewDescription")
-                : activeView === "top"
-                  ? t("topRatedDescription")
-                  : t("mealsDescription")}
-            </p>
+            <p>{viewDescription}</p>
           </div>
           <button class="primary-button" onclick={openAddModal}
             ><Plus size={18} strokeWidth={2.3} /> {t("logMeal")}</button
@@ -2322,55 +2472,41 @@
         {#if activeView === "overview"}
           {#if dataBusy}<div class="data-loading">
               <div class="status-pulse"></div>
-              {t("openingTable")}
+              {t("loadingMeals")}
             </div>{/if}
           <section class="hero-grid">
             <div class="hero-card">
               <div class="hero-copy">
                 <div class="hero-kicker">
                   <span class="live-dot"></span>
-                  {t("yourTableSeason")}
+                  {t("yourActivity")}
                 </div>
-                <h2>{t("keepGoodStuff")}<br /><em>{t("onTheTable")}</em></h2>
-                <p>{t("sharedMemories", { count: meals.length })}</p>
+                <h2>{t("mealsHeadingLine")}<br /><em>{t("ratingsHeading")}</em></h2>
+                <p>{t("mealArchiveSummary")}</p>
                 <button class="text-button" onclick={() => setView("meals")}
-                  >{t("browseAllMeals")} <ArrowUpRight size={16} /></button
+                  >{t("myMeals")} <ArrowUpRight size={16} /></button
                 >
               </div>
             </div>
             <div class="stats-stack">
               <div class="stat-card stat-cream">
                 <div class="stat-top">
-                  <span class="stat-label">{t("mealsLogged")}</span><Utensils
+                  <span class="stat-label">{t("dishesYouCanSee")}</span><Utensils
                     size={18}
                   />
                 </div>
-                <strong>{meals.length}</strong><span class="stat-detail"
-                  ><span class="trend-up"
-                    >↗ {meals.length
-                      ? Math.round(
-                          (meals.filter((meal) =>
-                            meal.date.startsWith(
-                              String(new Date().getFullYear()),
-                            ),
-                          ).length /
-                            meals.length) *
-                            100,
-                        )
-                      : 0}%</span
-                  >
-                  {t("thisYear")}</span
-                >
+                <strong>{discoverableMeals.length}</strong>
+                <span class="stat-detail">{t("dishesThisYear", { count: mealsThisYear })}</span>
               </div>
               <div class="stat-card stat-sage">
                 <div class="stat-top">
-                  <span class="stat-label">{t("tableAverage")}</span><Star
+                  <span class="stat-label">{t("averageRating")}</span><Star
                     size={18}
                     fill="currentColor"
                   />
                 </div>
-                <strong>{overallAverage}</strong><span class="stat-detail"
-                  >{t("acrossRatings", { count: totalRatings })}</span
+                <strong>{visibleRatings.length ? formatRating(average(visibleRatings), 1) : "—"}</strong><span class="stat-detail"
+                  >{t("acrossRatings", { count: visibleRatings.length })}</span
                 >
               </div>
               <div class="stat-card stat-terracotta">
@@ -2390,15 +2526,11 @@
             <div class="timeline-column">
               <div class="section-heading">
                 <div>
-                  <div class="eyebrow muted">{t("yourArchive")}</div>
-                  <h2>{t("recentTable")}</h2>
+                  <h2>{t("recentMeals")}</h2>
                 </div>
-                <button class="quiet-button" onclick={() => setView("meals")}
-                  >{t("viewArchive")} <ArrowUpRight size={15} /></button
-                >
               </div>
               <div class="timeline-card">
-                {#each groups.slice(0, 3) as group}
+                {#each recentGroups as group (group.key)}
                   <div class="timeline-group">
                     <div class="group-heading">
                       <span class="year-pill">{group.year}</span><span
@@ -2423,17 +2555,9 @@
                           </div>
                           <div class="meal-row-copy">
                             <strong>{meal.name}</strong><span
-                              >{groupLabel(meal.circle)} <i>·</i>
+                              >{#if mealGroupLabels(meal).length}{mealGroupLabels(meal).join(", ")} <i>·</i>{/if}
                               {meal.addedBy}</span
-                            >{#if allowedDietaryTags(meal.dietaryTags).length}<div
-                                class="card-tags"
-                              >
-                                {#each allowedDietaryTags(meal.dietaryTags) as tag}<span
-                                    >{tag === "vegan"
-                                      ? t("dietaryVegan")
-                                      : t("dietaryVegetarian")}</span
-                                  >{/each}
-                              </div>{/if}
+                            >{@render mealTags(meal, "card", parseRecipe(meal.recipe)?.foodCategory)}
                           </div>
                           <div class="row-rating">
                             <Star size={14} fill="currentColor" /><strong
@@ -2445,6 +2569,8 @@
                       {/each}
                     </div>
                   </div>
+                {:else}
+                  <p class="overview-empty">{t("noMeals")}</p>
                 {/each}
               </div>
             </div>
@@ -2452,8 +2578,7 @@
             <aside class="side-column">
               <div class="section-heading compact">
                 <div>
-                  <div class="eyebrow muted">{t("mostLoved")}</div>
-                  <h2>{t("topOfTable")}</h2>
+                  <h2>{t("topRecipesHeading")}</h2>
                 </div>
                 <button
                   class="circle-icon-button"
@@ -2463,7 +2588,7 @@
                 >
               </div>
               <div class="top-card">
-                {#each topMeals.slice(0, 3) as meal, index}
+                {#each topRecipes.slice(0, 3) as meal, index (meal.id)}
                   <button class="top-meal" onclick={() => selectMeal(meal)}
                     ><span class="rank">0{index + 1}</span>
                     <div class="top-thumb">
@@ -2471,18 +2596,10 @@
                     </div>
                     <div class="top-copy">
                       <strong>{meal.name}</strong><span
-                        >{t("tableRatings", {
+                        >{t("ratingCount", {
                           count: meal.ratings.length,
                         })}</span
-                      >{#if allowedDietaryTags(meal.dietaryTags).length}<div
-                          class="card-tags compact"
-                        >
-                          {#each allowedDietaryTags(meal.dietaryTags) as tag}<span
-                              >{tag === "vegan"
-                                ? t("dietaryVegan")
-                                : t("dietaryVegetarian")}</span
-                            >{/each}
-                        </div>{/if}
+                      >{@render mealTags(meal, "compact", parseRecipe(meal.recipe)?.foodCategory)}
                     </div>
                     <div class="top-score">
                       <Star size={13} fill="currentColor" />{average(
@@ -2490,17 +2607,9 @@
                       ).toFixed(1)}
                     </div></button
                   >
+                {:else}
+                  <p class="overview-empty">{t("noRatedRecipes")}</p>
                 {/each}
-                <div class="top-footer">
-                  <span
-                    ><Flame size={14} color="#287344" />
-                    {t("tableOnRoll")}</span
-                  ><span class="mini-avatar-stack"
-                    >{#each [...new Set(meals.flatMap( (meal) => meal.ratings.map((rating) => rating.initials), ))].slice(0, 4) as initials}<i
-                        >{initials}</i
-                      >{/each}</span
-                  >
-                </div>
               </div>
               <div class="invite-card">
                 <div class="invite-icon"><Users size={19} /></div>
@@ -2516,7 +2625,7 @@
               </div>
             </aside>
           </section>
-        {:else if activeView === "meals"}
+        {:else if activeView === "meals" || activeView === "group" || activeView === "recipes"}
           <section class="archive-view">
             <div class="view-toolbar">
               <div class="filter-pills">
@@ -2530,7 +2639,11 @@
                   class="filter-pill"
                   onclick={() => (archiveSort = "rating")}
                   ><Trophy size={15} /> {t("byRating")}</button
-                >
+                ><button
+                  class:active={archiveSort === "name"}
+                  class="filter-pill"
+                  onclick={() => (archiveSort = "name")}
+                >{t("byName")}</button>
               </div>
               <div class="filter-control">
                 <button
@@ -2540,16 +2653,14 @@
                   {t("filter")}
                   <ChevronDown size={14} /></button
                 >{#if showFilterMenu}<div class="filter-menu">
-                    <label
+                    {#if activeView === "meals"}<label
                       ><span>{t("filterByCircle")}</span><select
                         bind:value={filterCircle}
-                        ><option value="all">{t("allCircles")}</option><option
-                          value="__none__">{t("noGroup")}</option
-                        >{#each circles as circle}<option value={circle.name}
+                        ><option value="all">{t("allCircles")}</option>{#each circles as circle}<option value={circle.id}
                             >{circle.name}</option
                           >{/each}</select
                       ></label
-                    ><label
+                    >{/if}<label
                       ><span>{t("filterByYear")}</span><select
                         bind:value={filterYear}
                         ><option value="all">{t("allYears")}</option
@@ -2566,81 +2677,47 @@
               </div>
             </div>
             <div class="archive-grid">
-              {#each groups as group}
-                <section class="archive-group">
-                  <div class="archive-heading">
-                    <span class="year-pill">{group.year}</span>
-                    <h2>{group.month}</h2>
-                    <span class="archive-count"
-                      >{group.meals.length === 1
-                        ? t("memory", { count: group.meals.length })
-                        : t("memories", { count: group.meals.length })}</span
-                    >
-                  </div>
-                  <div class="archive-meals">
-                    {#each group.meals as meal}<button
-                        class="archive-card"
-                        onclick={() => selectMeal(meal)}
-                        ><div class="archive-image">
-                          <MealImage src={meal.image} alt={meal.name} /><span
-                            class="archive-date">{formatDate(meal.date)}</span
-                          ><span
-                            class="archive-heart"
-                            role="button"
-                            tabindex="0"
-                            aria-label={savedMealIds.includes(meal.id)
-                              ? t("removeSavedMeal")
-                              : t("saveMeal")}
-                            onclick={(event) => {
-                              event.stopPropagation();
-                              toggleSavedMeal(meal);
-                            }}
-                            onkeydown={(event) => {
-                              if (event.key === "Enter" || event.key === " ") {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                toggleSavedMeal(meal);
-                              }
-                            }}
-                            >{#if savedMealIds.includes(meal.id)}<Heart
-                                size={14}
-                                fill="currentColor"
-                              />{:else}<Heart size={14} />{/if}</span
-                          >
-                        </div>
-                        <div class="archive-card-content">
-                          <div class="archive-title-row">
-                            <h3>{meal.name}</h3>
-                            <div class="archive-rating">
-                              <Star size={13} fill="currentColor" />{average(
-                                meal.ratings,
-                              ).toFixed(1)}
-                            </div>
-                          </div>
-                          <p>{mealNote(meal.note)}</p>
-                          {#if allowedDietaryTags(meal.dietaryTags).length}<div
-                              class="card-tags"
-                            >
-                              {#each allowedDietaryTags(meal.dietaryTags) as tag}<span
-                                  >{tag === "vegan"
-                                    ? t("dietaryVegan")
-                                    : t("dietaryVegetarian")}</span
-                                >{/each}
-                            </div>{/if}<span class="archive-meta"
-                            >{groupLabel(meal.circle)} <i>·</i>
-                            {t("tableRatings", {
-                              count: meal.ratings.length,
-                            })}</span
-                          >
-                        </div></button
-                      >{/each}
-                  </div>
-                </section>
-              {:else}<div class="empty-state">
+              {#if dataBusy && !archiveMeals.length}
+                <div class="data-loading" role="status">
+                  <div class="status-pulse"></div>
+                  {t("loadingMeals")}
+                </div>
+              {:else if !archiveMeals.length}
+                <div class="empty-state">
                   <Utensils size={26} />
-                  <h3>{t("noMeals")}</h3>
-                  <p>{t("noMealsCopy")}</p>
-                </div>{/each}
+                  <h3>{t(activeView === "recipes" ? "noRecipes" : "noMeals")}</h3>
+                  {#if searchTerm || filterYear !== "all" || filterCircle !== "all"}
+                    <p>{t("tryDifferentFilters")}</p>
+                  {:else if activeView === "recipes"}
+                    <p>{t("noPublicRecipesCopy")}</p>
+                  {/if}
+                </div>
+              {:else if archiveSort !== "date"}
+                <div class="archive-meals">
+                  {#each archiveMeals as meal (meal.id)}
+                    {@render archiveCard(meal)}
+                  {/each}
+                </div>
+              {:else}
+                {#each archiveGroups as group (group.key)}
+                  <section class="archive-group">
+                    <div class="archive-heading">
+                      <span class="year-pill">{group.year}</span>
+                      <h2>{group.month}</h2>
+                      <span class="archive-count"
+                        >{group.meals.length === 1
+                          ? t("memory", { count: group.meals.length })
+                          : t("memories", { count: group.meals.length })}</span
+                      >
+                    </div>
+                    <div class="archive-meals">
+                      {#each group.meals as meal (meal.id)}
+                        {@render archiveCard(meal)}
+                      {/each}
+                    </div>
+                  </section>
+                {/each}
+              {/if}
             </div>
           </section>
         {:else}
@@ -2649,19 +2726,41 @@
               <div class="ranking-title">
                 <Trophy size={22} color="#287344" />
                 <div>
-                  <strong>{t("allTimeFavorites")}</strong><span
+                  <strong>{t("topRecipesHeading")}</strong><span
                     >{t("rankedByAverage")}</span
                   >
                 </div>
               </div>
-              <div class="top-summary">
-                <strong>{overallAverage}</strong><span
-                  >{t("averageAcrossMeals", { count: meals.length })}</span
-                >
-              </div>
+            </div>
+            <div class="ranking-filters">
+              <label class="field">
+                <span>{t("dietaryTags")}</span>
+                <div class="select-wrap">
+                  <select bind:value={rankedDietaryFilter}>
+                    <option value="all">{t("allDietaryTags")}</option>
+                    {#each dietaryTagOptions as option (option.value)}
+                      <option value={option.value}>{t(option.key)}</option>
+                    {/each}
+                    <option value="none">{t("noDietaryTags")}</option>
+                  </select>
+                  <ChevronDown size={15} />
+                </div>
+              </label>
+              <label class="field">
+                <span>{t("foodCategory")}</span>
+                <div class="select-wrap">
+                  <select bind:value={rankedCategoryFilter}>
+                    <option value="all">{t("allFoodCategories")}</option>
+                    {#each selectableFoodCategories as category (category)}
+                      <option value={category}>{t(`foodCategory_${category}`)}</option>
+                    {/each}
+                  </select>
+                  <ChevronDown size={15} />
+                </div>
+              </label>
             </div>
             <div class="ranking-list">
-              {#each topMeals as meal, index}<button
+              {#each rankedRecipes as meal, index (meal.id)}<button
                   class="ranking-row"
                   onclick={() => selectMeal(meal)}
                   ><span class:gold={index === 0} class="ranking-number"
@@ -2674,17 +2773,9 @@
                     <h3>{meal.name}</h3>
                     <p>{mealNote(meal.note)}</p>
                     <span
-                      >{groupLabel(meal.circle)} <i>·</i>
+                      >{#if mealGroupLabels(meal).length}{mealGroupLabels(meal).join(", ")} <i>·</i>{/if}
                       {t("loggedDate", { date: formatDate(meal.date) })}</span
-                    >{#if allowedDietaryTags(meal.dietaryTags).length}<div
-                        class="card-tags"
-                      >
-                        {#each allowedDietaryTags(meal.dietaryTags) as tag}<span
-                            >{tag === "vegan"
-                              ? t("dietaryVegan")
-                              : t("dietaryVegetarian")}</span
-                          >{/each}
-                      </div>{/if}
+                    >{@render mealTags(meal, "card", parseRecipe(meal.recipe)?.foodCategory)}
                   </div>
                   <div class="rating-people">
                     <div class="rating-avatars">
@@ -2701,7 +2792,14 @@
                     ).toFixed(1)}<span>/ 5</span>
                   </div>
                   <ChevronRight size={18} color="#c1c8c1" /></button
-                >{/each}
+                >{:else}
+                <div class="overview-empty" role="status">
+                  <p>{t("noRatedRecipes")}</p>
+                  {#if rankedFiltersActive || searchTerm}
+                    <p>{t("tryDifferentFilters")}</p>
+                  {/if}
+                </div>
+              {/each}
             </div>
           </section>
         {/if}
@@ -2713,16 +2811,23 @@
       {@const recipeUrl = recipeSourceUrl(recipeView?.source)}
       {@const recipeText = recipeView ? (recipeUrl ? "" : recipeView.source) : selectedMeal.recipe}
       {@const veganizeBase = currentUser && !selectedMeal.dietaryTags?.includes("vegan") ? recipeForVeganizing(recipeView, recipeText) : null}
-
+      {@const score = average(selectedMeal.ratings)}
       <aside class="detail-drawer" aria-label={t("mealDetails")}>
         <div class="drawer-image">
-          <MealImage src={selectedMeal.image} alt={selectedMeal.name} eager />
+          <MealImage
+            src={selectedMeal.image}
+            alt={selectedMeal.name}
+            eager
+            expandLabels={{
+              expand: t("openMealPhoto"),
+              collapse: t("collapseMealPhoto"),
+            }}
+          />
           <div class="drawer-image-top">
-            <span class="drawer-tag"
-              ><span class="live-dot"></span>{groupLabel(
-                selectedMeal.circle,
-              )}</span
-            ><button
+            {#if mealGroupLabels(selectedMeal).length}
+              <span class="drawer-tag"><span class="live-dot"></span>{mealGroupLabels(selectedMeal).join(", ")}</span>
+            {/if}
+            <button
               class="drawer-close"
               aria-label={t("closeDialog")}
               onclick={() => (selectedMeal = null)}><X size={17} /></button
@@ -2740,7 +2845,10 @@
                     <button
                       onclick={() => selectedMeal && openEditMeal(selectedMeal)}
                       >{t("editMeal")}</button
-                    ><button onclick={removeMeal}>{t("deleteMeal")}</button>
+                    ><button
+                      onclick={(event) => selectedMeal &&
+                        openDeleteDialog({ kind: "dish", item: selectedMeal }, event.currentTarget)}
+                    >{t("deleteMeal")}</button>
                   </div>{/if}{/if}
             </div>
           </div>
@@ -2766,6 +2874,7 @@
               /></button
             >
           </div>
+          {@render mealTags(selectedMeal, "detail", recipeView?.foodCategory)}
           <p class="drawer-note">{mealNote(selectedMeal.note)}</p>
           {#if recipeText}<div class="recipe-chip">
               <BookOpen size={16} /><span>{recipeText}</span>
@@ -2779,129 +2888,112 @@
             ><Leaf size={15} /> {t("recipeVeganize")}</button>
             {#if hasImportDraft}<p class="recipe-veganize-hint">{t("recipeVeganizeDraftBusy")}</p>{/if}
           {/if}
-          {#if recipeView}
+          {#if recipeView && (recipeUrl || recipeView.ingredients.length || recipeView.steps.length)}
             <section class="recipe-viewer">
               <div class="recipe-viewer-head">
                 <div><BookOpen size={16} /><strong>{t("recipe")}</strong></div>
-                <label
-                  >{t("servings")}
-                  <input
-                    aria-label={t("servings")}
-                    type="number"
-                    min="1"
-                    step="1"
-                    bind:value={recipePortionView}
-                  /></label
-                >
+                {#if recipeView.ingredients.length}
+                  <label>
+                    {t("servings")}
+                    <input
+                      aria-label={t("servings")}
+                      type="number"
+                      min="1"
+                      step="1"
+                      bind:value={recipePortionView}
+                    />
+                  </label>
+                {/if}
               </div>
-              <div class="recipe-unit-toggle" aria-label={t("ingredientUnit")}>
-                <button
-                  class:active={recipeUnitSystem === "metric"}
-                  onclick={() => (recipeUnitSystem = "metric")}
-                  >{t("metric")}</button
-                ><button
-                  class:active={recipeUnitSystem === "imperial"}
-                  onclick={() => (recipeUnitSystem = "imperial")}
-                  >{t("imperial")}</button
-                >
-              </div>
-              {#if recipeUrl}<a
-                  class="recipe-source"
-                  href={recipeUrl}
-                  target="_blank"
-                  rel="noreferrer">{t("openRecipeSource")}</a
-                >{/if}
-              <div class="recipe-view-section">
-                <h3>{t("ingredients")}</h3>
-                {#each recipeView.categories as category}<div
-                    class="recipe-view-category"
-                  >
-                    <strong>{recipeCategoryLabel(category)}</strong
-                    >{#each recipeView.ingredients.filter((item) => item.category === category) as ingredient (ingredient.id)}<div
-                      >
-                        <span
-                          >{formatIngredient(
+              {#if recipeView.ingredients.length}
+                <div class="recipe-unit-toggle" aria-label={t("ingredientUnit")}>
+                  <button
+                    class:active={recipeUnitSystem === "metric"}
+                    onclick={() => (recipeUnitSystem = "metric")}
+                  >{t("metric")}</button>
+                  <button
+                    class:active={recipeUnitSystem === "imperial"}
+                    onclick={() => (recipeUnitSystem = "imperial")}
+                  >{t("imperial")}</button>
+                </div>
+              {/if}
+              {#if recipeUrl}
+                <a class="recipe-source" href={recipeUrl} target="_blank" rel="noreferrer">
+                  {t("openRecipeSource")}
+                </a>
+              {/if}
+              {#if recipeView.ingredients.length}
+                <div class="recipe-view-section">
+                  <h3>{t("ingredients")}</h3>
+                  {#each recipeView.categories as category}
+                    <div class="recipe-view-category">
+                      <strong>{recipeCategoryLabel(category)}</strong>
+                      {#each recipeView.ingredients.filter((item) => item.category === category) as ingredient (ingredient.id)}
+                        <div>
+                          <span>{formatIngredient(
                             ingredient,
                             recipeView.portions,
                             Math.max(1, Number(recipePortionView) || 1),
                             recipeUnitSystem,
                             language,
-                          )}</span
-                        >
-                      </div>{/each}
-                  </div>{/each}
-              </div>
-              <div class="recipe-view-section">
-                <h3>{t("method")}</h3>
-                <ol class="recipe-view-steps">
-                  {#each recipeView.steps as step, index (step.id)}<li>
-                      <span>{index + 1}</span>
-                      <p>
-                        {formatStep(
+                          )}</span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              {#if recipeView.steps.length}
+                <div class="recipe-view-section">
+                  <h3>{t("method")}</h3>
+                  <ol class="recipe-view-steps">
+                    {#each recipeView.steps as step, index (step.id)}
+                      <li>
+                        <span>{index + 1}</span>
+                        <p>{formatStep(
                           step.instructions,
                           recipeView,
                           Math.max(1, Number(recipePortionView) || 1),
                           recipeUnitSystem,
                           language,
-                        )}
-                      </p>
-                    </li>{/each}
-                </ol>
-              </div>
+                        )}</p>
+                      </li>
+                    {/each}
+                  </ol>
+                </div>
+              {/if}
             </section>
           {/if}
-          {#if recipeView?.foodCategory || selectedMeal.dietaryTags?.length}
-            <div class="meal-dietary-tags">
-              {#if recipeView?.foodCategory}
-                <span class="dietary-tag">{t(`foodCategory_${recipeView.foodCategory}`)}</span>
-              {/if}
-              {#each selectedMeal.dietaryTags ?? [] as tag}
-                {@const option = dietaryTagOptions.find(
-                  (item) => item.value === tag,
-                )}
-                {#if option}<span class="dietary-tag">{t(option.key)}</span
-                  >{/if}
-              {/each}
-            </div>
-          {/if}
           <div class="rating-summary">
+            <svg class="rating-star-definitions" width="0" height="0" aria-hidden="true">
+              <defs>
+                <linearGradient id="meal-rating-half-fill">
+                  <stop offset="50%" stop-color="currentColor" />
+                  <stop offset="50%" stop-color="currentColor" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+            </svg>
             <div class="rating-number">
-              <strong>{average(selectedMeal.ratings).toFixed(1)}</strong>
-              <div class="stars">
-                {#each Array(5) as _, i}<Star
-                    class={starFill(average(selectedMeal.ratings), i) === "half"
-                      ? "half"
-                      : undefined}
-                    size={15}
-                    fill={starFill(average(selectedMeal.ratings), i) === "empty"
-                      ? "none"
-                      : "currentColor"}
-                  />{/each}
+              <strong>{selectedMeal.ratings.length ? formatRating(score, 1) : "—"}</strong>
+              <div class="stars" aria-hidden="true">
+                {@render readOnlyStars(score, 15)}
               </div>
-              <span
-                >{t("tableRatings", {
-                  count: selectedMeal.ratings.length,
-                })}</span
-              >
+              <span>{t("ratingCount", { count: selectedMeal.ratings.length })}</span>
             </div>
-            <div class="rating-bars">
-              {#each [5, 4, 3, 2, 1] as level}
-                <div class="rating-bar-row">
-                  <span>{level}</span>
-                  <div class="bar-track">
-                    <div
-                      class="bar-fill"
-                      style={`width: ${selectedMeal.ratings.length ? (selectedMeal.ratings.filter((r) => Math.round(r.value) === level).length / selectedMeal.ratings.length) * 100 : 0}%`}
-                    ></div>
-                  </div>
-                  <small
-                    >{selectedMeal.ratings.filter(
-                      (r) => Math.round(r.value) === level,
-                    ).length}</small
+            <figure class="rating-spread">
+              <figcaption>{t("ratingBreakdown")}</figcaption>
+              <ol class="rating-scale" role="list">
+                {#each ratingBreakdown(selectedMeal.ratings) as { score, count } (score)}
+                  <li
+                    class:has-ratings={count > 0}
+                    aria-label={t("ratingsAtScore", { score: formatRating(score), count })}
                   >
-                </div>
-              {/each}
-            </div>
+                    <span class="rating-scale-count" aria-hidden="true">{count}</span>
+                    <span aria-hidden="true">{formatRating(score)}</span>
+                  </li>
+                {/each}
+              </ol>
+            </figure>
           </div>
           <div class="rating-divider"></div>
           <div class="your-rating">
@@ -2945,16 +3037,19 @@
             >
             <button
               class="save-rating"
-              disabled={!ratingDraft}
+              disabled={!ratingDraft || ratingSaving}
+              aria-busy={ratingSaving}
               onclick={saveRating}
-              >{ratingDraft
-                ? t("saveStarRating", { count: ratingDraft })
-                : t("chooseRating")}<Check size={15} /></button
+              >{ratingSaving
+                ? t("savingMeal")
+                : ratingDraft
+                  ? t("saveStarRating", { count: formatRating(ratingDraft) })
+                  : t("chooseRating")}<Check size={15} /></button
             >
           </div>
           <div class="rated-by">
             <div class="rated-heading">
-              <strong>{t("ratedByTable")}</strong><span
+              <strong>{t("ratedByGroupMembers")}</strong><span
                 >{t("people", { count: selectedMeal.ratings.length })}</span
               >
             </div>
@@ -2968,21 +3063,13 @@
                   >{rating.name}{#if rating.isCurrentUser}
                     <small>{t("you")}</small>{/if}</span
                 >
-                <span class="person-stars"
-                  >{#each Array(5) as _, i}<Star
-                      class={starFill(rating.value, i) === "half"
-                        ? "half"
-                        : undefined}
-                      size={12}
-                      fill={starFill(rating.value, i) === "empty"
-                        ? "none"
-                        : "currentColor"}
-                    />{/each}</span
-                >
-                <strong>{rating.value.toFixed(1)}</strong>
-                {#if rating.review}<p class="person-review">
-                    “{rating.review}”
-                  </p>{/if}
+                <span class="person-stars" aria-hidden="true">
+                  {@render readOnlyStars(rating.value, 14)}
+                </span>
+                <strong>{formatRating(rating.value, 1)}</strong>
+                {#if rating.review?.trim()}
+                  <p class="person-review">{rating.review}</p>
+                {/if}
               </div>
             {/each}
           </div>
@@ -3136,7 +3223,8 @@
                 {#if editingCircle && canManageCircle}<button
                     type="button"
                     class="danger-button"
-                    onclick={() => editingCircle && removeCircle(editingCircle)}
+                    onclick={(event) => editingCircle &&
+                      openDeleteDialog({ kind: "group", item: editingCircle }, event.currentTarget)}
                     disabled={circleBusy}>{t("deleteCircle")}</button
                   >{/if}{#if canManageCircle}<button
                     type="submit"
@@ -3152,12 +3240,45 @@
       </div>
     {/if}
 
+    {#if deleteTarget}
+      {@const isGroup = deleteTarget.kind === "group"}
+      <dialog
+        bind:this={deleteDialog}
+        class="delete-dialog"
+        aria-labelledby="delete-title"
+        aria-describedby="delete-description"
+        oncancel={(event) => {
+          if (deleteBusy) event.preventDefault();
+        }}
+        onclose={() => {
+          if (!deleteDialog?.open) deleteTarget = undefined;
+        }}
+      >
+        <h2 id="delete-title">
+          {t(isGroup ? "confirmDeleteCircle" : "confirmDeleteMeal", { name: deleteTarget.item.name })}
+        </h2>
+        <p id="delete-description">{t(isGroup ? "deleteCircleDescription" : "deleteMealDescription")}</p>
+        {#if deleteError}
+          <p class="delete-error" role="alert">{deleteError}</p>
+        {/if}
+        <div class="delete-actions">
+          <button type="button" disabled={deleteBusy} onclick={() => deleteDialog?.close()}>
+            {t("cancel")}
+          </button>
+          <button type="button" class="confirm-delete" disabled={deleteBusy} onclick={confirmDeletion}>
+            {t(deleteBusy ? "deleting" : isGroup ? "deleteCircle" : "deleteMeal")}
+          </button>
+        </div>
+      </dialog>
+    {/if}
+
     {#if showAddModal}
       <div
         class="modal-backdrop"
         role="presentation"
-        onclick={(event) =>
-          event.target === event.currentTarget && closeRecipeEditor()}
+        onclick={(event) => {
+          if (event.target === event.currentTarget) closeRecipeEditor();
+        }}
         transition:fade={{ duration: 170 }}
       >
         <dialog
@@ -3179,6 +3300,7 @@
               <p>{t("newMemoryCopy")}</p>
             </div>
             <button
+              type="button"
               class="drawer-close light"
               aria-label={t("closeDialog")}
               disabled={mealBusy || (!editingMeal && hasImportDraft && imageProcessing)}
@@ -3337,7 +3459,7 @@
                   <ChevronDown size={15} />
                 </div>
               </label>
-              <label class="field"
+              <label class="field full"
                 ><span>{t("date")}</span>
                 <div class="input-with-icon">
                   <CalendarDays size={16} /><input
@@ -3346,17 +3468,27 @@
                   />
                 </div></label
               >
-              <label class="field"
-                ><span>{t("whichCircle")}</span>
-                <div class="select-wrap">
-                  <select bind:value={newMeal.circle}
-                    ><option value="">{t("unsorted")}</option
-                    >{#each circles as circle}<option value={circle.name}
-                        >{circle.name}</option
-                      >{/each}</select
-                  ><ChevronDown size={15} />
-                </div></label
-              >
+              {#if assignableGroups.length}
+                <fieldset class="dietary-field full">
+                  <legend>{t("recipeGroups")} <em>{t("optional")}</em></legend>
+                  <div class="dietary-options">
+                    {#each assignableGroups as circle (circle.id)}
+                      <label class="dietary-option" class:active={newMeal.groupIds.includes(circle.id)}>
+                        <input type="checkbox" value={circle.id} bind:group={newMeal.groupIds} />
+                        {circle.name}
+                      </label>
+                    {/each}
+                  </div>
+                </fieldset>
+              {/if}
+              <fieldset class="dietary-field full">
+                <legend>{t("recipeVisibility")}</legend>
+                <label class="dietary-option" class:active={newMeal.isPrivate}>
+                  <input type="checkbox" bind:checked={newMeal.isPrivate} />
+                  {t("privateRecipe")}
+                </label>
+                <small>{t(newMeal.isPrivate ? "privateRecipeHelp" : "discoverableRecipeHelp")}</small>
+              </fieldset>
               <fieldset class="recipe-editor full">
                 <legend>{t("recipe")} <em>{t("optional")}</em></legend>
                 <div class="recipe-editor-top">
@@ -3535,6 +3667,7 @@
                 id="meal-image"
                 type="file"
                 accept="image/*"
+                disabled={mealBusy}
                 onchange={handleImageUpload}
               />
               <label for="meal-image" class:has-image={imagePreview}>
@@ -3564,22 +3697,18 @@
                 {t("recipeImportRemovePhoto")}
               </button>
             {/if}
-            <div class="modal-footer">
-              <span class="privacy-note"
-                ><CircleUserRound size={15} />
-                {newMeal.circle
-                  ? t("sharedWithCircle")
-                  : t("noGroupMeal")}</span
-              ><button
+            <span class="meal-progress-status" role="status">
+              {mealProgressKey ? t(mealProgressKey) : ""}
+            </span>
+            <div class="modal-footer meal-submit-footer">
+              <button
                 type="submit"
                 class="primary-button"
                 disabled={mealBusy || imageProcessing || (!editingMeal && recipeImport.kind === "running") || !newMeal.name.trim()}
                 aria-busy={mealBusy || imageProcessing}
-                >{#if mealBusy}{t("savingMeal")}{:else if imageProcessing}{t(
-                    "optimizingImage",
-                  )}{:else if editingMeal}<Check size={17} />
+                >{#if mealProgressKey}{t(mealProgressKey)}{:else if editingMeal}<Check size={17} />
                   {t("saveMealChanges")}{:else}<Plus size={17} />
-                  {t("addToTable")}{/if}</button
+                  {t("addMeal")}{/if}</button
               >
             </div>
           </form>
@@ -3618,10 +3747,10 @@
                   item.id === notification.id ? { ...item, read: true } : item,
                 );
               }
-              activeView = "meals";
-              filterCircle = notification.circleName;
               showNotificationMenu = false;
               await loadUserMeals();
+              const circle = circles.find((group) => group.id === notification.circleId);
+              if (circle) setView("group", circle.id);
             }}
           >
             <span class="notification-icon"><Users size={14} /></span><span
@@ -4396,10 +4525,6 @@
     opacity: 0.7;
     font-size: 9px;
   }
-  .trend-up {
-    color: #648d67;
-    font-weight: 700;
-  }
   .content-grid {
     display: grid;
     grid-template-columns: minmax(0, 1.47fr) minmax(285px, 0.72fr);
@@ -4614,48 +4739,6 @@
     color: #d79a4f;
     font-size: 10px;
   }
-  .top-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 15px 0 14px;
-    color: #a2aaa3;
-    font-size: 9px;
-  }
-  .top-footer > span:first-child {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .mini-avatar-stack {
-    display: flex;
-    align-items: center;
-  }
-  .mini-avatar-stack i {
-    display: grid;
-    place-items: center;
-    width: 20px;
-    height: 20px;
-    margin-left: -4px;
-    border: 2px solid #fffefa;
-    border-radius: 50%;
-    color: #496052;
-    background: #d4e1d4;
-    font-size: 6px;
-    font-style: normal;
-    font-weight: 700;
-  }
-  .mini-avatar-stack i:first-child {
-    margin-left: 0;
-    background: #f0c4a5;
-  }
-  .mini-avatar-stack i:nth-child(3) {
-    background: #f1dfa6;
-  }
-  .mini-avatar-stack i:last-child {
-    color: #718078;
-    background: #ecebe4;
-  }
   .invite-card {
     display: flex;
     align-items: center;
@@ -4688,6 +4771,11 @@
   .text-button.small {
     margin-top: 8px;
     font-size: 9px;
+  }
+  .overview-empty {
+    padding: 14px;
+    color: #78877d;
+    font-size: 11px;
   }
   .archive-view,
   .top-view {
@@ -4851,8 +4939,6 @@
   .top-intro {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    max-width: 850px;
     padding: 20px 22px;
     border: 1px solid #ebe8df;
     border-radius: 14px;
@@ -4877,24 +4963,19 @@
     color: #a5ada5;
     font-size: 10px;
   }
-  .top-summary {
-    display: flex;
-    align-items: center;
-    gap: 9px;
+  .ranking-filters {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    gap: 12px;
+    margin-top: 16px;
   }
-  .top-summary strong {
-    color: #55735e;
-    font-family: "DM Serif Display", Georgia, serif;
-    font-size: 28px;
-    font-weight: 400;
+  .ranking-filters .select-wrap select {
+    padding-right: 36px;
   }
-  .top-summary span {
-    color: #a5ada5;
-    font-size: 9px;
-    line-height: 1.4;
+  .ranking-filters .select-wrap :global(svg) {
+    right: 12px;
   }
   .ranking-list {
-    max-width: 850px;
     margin-top: 18px;
     border: 1px solid #ebe8df;
     border-radius: 14px;
@@ -4943,7 +5024,6 @@
     font-size: 12px;
   }
   .ranking-copy p {
-    max-width: 420px;
     margin-top: 5px;
     overflow: hidden;
     color: #a2aaa3;
@@ -5007,7 +5087,7 @@
     overflow: auto;
   }
   .drawer-image {
-    height: 209px;
+    min-height: 209px;
     background-color: #dad6c8;
     background-position: center;
     background-size: cover;
@@ -5025,6 +5105,9 @@
     );
     pointer-events: none;
   }
+  .drawer-image:has(> :global(.meal-image.expanded))::after {
+    display: none;
+  }
   .drawer-image-top,
   .drawer-image-bottom {
     position: absolute;
@@ -5034,9 +5117,19 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    pointer-events: none;
+  }
+  .drawer-image-top button,
+  .drawer-menu-wrap {
+    pointer-events: auto;
   }
   .drawer-image-top {
     top: 15px;
+    gap: 8px;
+  }
+  .drawer-image-top .drawer-close {
+    flex-shrink: 0;
+    margin-left: auto;
   }
   .drawer-image-bottom {
     bottom: 15px;
@@ -5149,12 +5242,9 @@
     color: #b8a88e;
   }
   .rating-summary {
-    display: flex;
-    gap: 21px;
+    display: grid;
+    gap: 16px;
     margin-top: 23px;
-  }
-  .rating-number {
-    min-width: 76px;
   }
   .rating-number strong {
     display: block;
@@ -5177,40 +5267,45 @@
     font-size: 8px;
     white-space: nowrap;
   }
-  .rating-bars {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    justify-content: center;
+  .rating-spread {
+    min-width: 0;
+    margin: 0;
+    color: #53665b;
+  }
+  .rating-spread figcaption {
+    margin-bottom: 8px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .rating-scale {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .rating-scale li {
+    display: grid;
+    justify-items: center;
     gap: 4px;
+    min-width: 0;
   }
-  .rating-bar-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: #a3aca4;
-    font-size: 8px;
+  .rating-scale-count {
+    display: grid;
+    place-items: center;
+    min-width: 22px;
+    min-height: 22px;
+    padding-inline: 2px;
+    border-radius: 999px;
+    background: #e8eee8;
+    font-weight: 700;
   }
-  .rating-bar-row > span {
-    width: 7px;
-  }
-  .bar-track {
-    height: 4px;
-    flex: 1;
-    overflow: hidden;
-    border-radius: 4px;
-    background: #eeeae2;
-  }
-  .bar-fill {
-    height: 100%;
-    border-radius: inherit;
-    background: #d99b55;
-  }
-  .rating-bar-row small {
-    width: 8px;
-    color: #a3aca4;
-    font-size: 8px;
-    text-align: right;
+  .has-ratings .rating-scale-count {
+    color: #fff;
+    background: #287344;
   }
   .rating-divider {
     height: 1px;
@@ -5316,7 +5411,8 @@
   }
   .person-stars {
     display: flex;
-    gap: 0;
+    flex-shrink: 0;
+    gap: 1px;
     color: #d99a50;
   }
   .person-rating > strong {
@@ -5507,6 +5603,16 @@
     border-radius: 7px;
     background-position: center;
     background-size: cover;
+  }
+  .meal-progress-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .meal-submit-footer .primary-button {
+    margin-inline-start: auto;
   }
   .modal-footer {
     display: flex;
@@ -5774,14 +5880,6 @@
     }
     .view-toolbar {
       margin-bottom: 17px;
-    }
-    .top-intro {
-      align-items: start;
-      flex-direction: column;
-      gap: 15px;
-    }
-    .top-summary {
-      align-self: end;
     }
     .ranking-row {
       gap: 9px;
@@ -6332,6 +6430,72 @@
   .danger-button:hover {
     background: #fce9df;
   }
+  .delete-dialog {
+    position: fixed;
+    inset: 0;
+    width: min(420px, calc(100% - 32px));
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
+    margin: auto;
+    padding: 24px;
+    border: 1px solid #e8dfd4;
+    border-radius: 17px;
+    color: #536459;
+    background: #fffefa;
+    box-shadow: 0 24px 58px rgba(17, 26, 22, .28);
+  }
+  .delete-dialog::backdrop {
+    background: rgba(15, 23, 18, .52);
+  }
+  .delete-dialog h2 {
+    margin: 0;
+    color: #2f4036;
+    font-family: "DM Serif Display", Georgia, serif;
+    font-size: 25px;
+    font-weight: 400;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
+  }
+  .delete-dialog p {
+    margin: 10px 0 0;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .delete-dialog .delete-error {
+    color: #a23d2b;
+  }
+  .delete-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 22px;
+  }
+  .delete-actions button {
+    min-height: 44px;
+    padding: 0 14px;
+    border: 1px solid #e1e6de;
+    border-radius: 8px;
+    color: #344a3d;
+    background: #f0f3ed;
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .delete-actions button:hover:not(:disabled) {
+    background: #e6ece3;
+  }
+  .delete-actions .confirm-delete {
+    border-color: #9c3e30;
+    color: #fff;
+    background: #a14232;
+  }
+  .delete-actions .confirm-delete:hover:not(:disabled) {
+    background: #893527;
+  }
+  .delete-actions button:disabled {
+    opacity: .65;
+    cursor: wait;
+  }
   .color-picker {
     display: flex;
     align-items: center;
@@ -6573,9 +6737,8 @@
   .top-score {
     color: #48a868;
   }
-  .stars :global(svg.half),
-  .person-stars :global(svg.half) {
-    clip-path: inset(0 50% 0 0);
+  .rating-star-definitions {
+    position: absolute;
   }
   .auth-switch,
   .text-button,
@@ -6801,6 +6964,7 @@
   .ranking-title,
   .stars,
   .person-stars,
+  .rating-star-definitions,
   .row-rating,
   .top-score {
     color: #287344;
@@ -6819,9 +6983,6 @@
   .top-meal:hover .top-copy strong,
   .meal-row:hover .meal-row-copy strong {
     color: #1f5f38;
-  }
-  .bar-fill {
-    background: #48a868;
   }
   .rating-picker button {
     color: #b7c1b8;
@@ -6858,6 +7019,12 @@
   .card-tags.compact span {
     padding: 2px 5px;
     font-size: 7px;
+  }
+  .dietary-tag.food-category-tag,
+  .card-tags .food-category-tag {
+    border-color: #e7d8c3;
+    color: #74532f;
+    background: #f7eee1;
   }
   .archive-heart {
     cursor: pointer;
@@ -6896,8 +7063,10 @@
     flex-basis: 100%;
     margin: 1px 0 2px 32px;
     color: #6d7b71;
-    font-size: 9px;
-    line-height: 1.45;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
   }
   .notification-wrap {
     position: relative;
@@ -6996,6 +7165,12 @@
   }
 
   @media (prefers-color-scheme: dark) {
+    .stars,
+    .person-stars,
+    .rating-star-definitions {
+      color: #73c98c;
+    }
+
     :global(html) {
       color-scheme: dark;
     }
@@ -7201,9 +7376,6 @@
     .rating-number > span {
       color: #a4b0a5;
     }
-    .bar-track {
-      background: #354237;
-    }
     .recipe-chip {
       color: #d3e2d6;
       background: #263a2d;
@@ -7282,10 +7454,15 @@
     .person-name {
       color: #9eaea3;
     }
-    .rating-bars,
-    .rating-bar-row,
-    .rating-bar-row small {
-      color: #a7b5aa;
+    .rating-spread {
+      color: #b7c8bb;
+    }
+    .rating-scale-count {
+      background: #263a2d;
+    }
+    .has-ratings .rating-scale-count {
+      color: #14281b;
+      background: #73c98c;
     }
     .rating-divider,
     .person-rating {
@@ -7309,6 +7486,12 @@
       border-color: #385742;
       color: #c3e3c9;
       background: #263a2d;
+    }
+    .dietary-tag.food-category-tag,
+    .card-tags .food-category-tag {
+      border-color: #64503a;
+      color: #eed2ac;
+      background: #3c3024;
     }
     .review-field span {
       color: #c3d0c6;
@@ -7378,6 +7561,25 @@
     .danger-button:hover {
       background: #493027;
     }
+    .delete-dialog {
+      border-color: #3a4b41;
+      color: #b7c8bb;
+      background: #1c2922;
+    }
+    .delete-dialog h2 {
+      color: #edf3ee;
+    }
+    .delete-dialog .delete-error {
+      color: #ffc4ad;
+    }
+    .delete-actions button:not(.confirm-delete) {
+      border-color: #45584c;
+      color: #e4eee6;
+      background: #2a3930;
+    }
+    .delete-actions button:not(.confirm-delete):hover:not(:disabled) {
+      background: #34473b;
+    }
     .invite-suggestions {
       border-color: #34463b;
       background: #202e26;
@@ -7419,7 +7621,7 @@
       -webkit-overflow-scrolling: touch;
     }
     .drawer-image {
-      height: 220px;
+      min-height: 220px;
     }
     .drawer-content {
       padding: 20px 18px 42px;
@@ -7427,12 +7629,6 @@
     .drawer-title-row h2 {
       max-width: calc(100vw - 95px);
       font-size: 30px;
-    }
-    .rating-summary {
-      gap: 14px;
-    }
-    .rating-number {
-      min-width: 72px;
     }
     .filter-pills {
       overflow-x: auto;

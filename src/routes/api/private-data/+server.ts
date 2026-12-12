@@ -1,5 +1,7 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { ID, Permission, Query, Role } from 'appwrite';
+import { mealSaveStreamType, type MealSaveEvent } from '$lib/types';
+import { mealAccess, mealPermissions } from '$lib/meal-access';
 
 const endpoint = import.meta.env.VITE_APPWRITE_ENDPOINT as string | undefined;
 const projectId = import.meta.env.VITE_APPWRITE_PROJECT_ID as string | undefined;
@@ -22,6 +24,7 @@ type AppwriteError = Error & { status?: number; code?: number };
 type User = { $id: string; name: string; email?: string };
 type CircleRow = Row & { name: string; ownerId: string; memberIds?: string[]; color?: string };
 type MealRow = Row & { ownerId: string; circle: string; imageId?: string; name: string };
+type MealRatingRow = Row & { mealId: string };
 type ProfileRow = Row & { username: string; displayName: string; userId: string };
 type StoredFile = { $id: string; $permissions?: string[]; mimeType?: string };
 type Membership = {
@@ -186,34 +189,12 @@ function circlePermissions(ownerId: string, teamId: string) {
   ];
 }
 
-function mealPermissions(ownerId: string, teamId?: string) {
-  return [
-    Permission.read(Role.user(ownerId)),
-    Permission.update(Role.user(ownerId)),
-    Permission.delete(Role.user(ownerId)),
-    ...(teamId ? [Permission.read(Role.team(teamId))] : [])
-  ];
-}
-
-function ratingPermissions(ownerId: string, teamId?: string) {
-  return mealPermissions(ownerId, teamId);
-}
-
 function notificationPermissions(recipientId: string, senderId: string) {
   return [
     Permission.read(Role.user(recipientId)),
     Permission.read(Role.user(senderId)),
     Permission.update(Role.user(recipientId)),
     Permission.delete(Role.user(recipientId))
-  ];
-}
-
-function filePermissions(ownerId: string, teamId?: string) {
-  return [
-    Permission.read(Role.user(ownerId)),
-    Permission.update(Role.user(ownerId)),
-    Permission.delete(Role.user(ownerId)),
-    ...(teamId ? [Permission.read(Role.team(teamId))] : [])
   ];
 }
 
@@ -247,10 +228,72 @@ async function ownedCircle(apiKey: string, userId: string, circleId: string) {
   return circle;
 }
 
+function mealIsVisible(meal: MealRow, userId: string, circles: CircleRow[]) {
+  return meal.ownerId === userId || !mealAccess(meal.$permissions).isPrivate ||
+    circles.some((circle) => mealBelongsToCircle(meal, circle));
+}
+
 async function canAccessMeal(apiKey: string, jwt: string, userId: string, meal: MealRow) {
-  if (meal.ownerId === userId) return true;
+  if (meal.ownerId === userId || !mealAccess(meal.$permissions).isPrivate) return true;
+  return mealIsVisible(meal, userId, await getCirclesForUser(apiKey, jwt, userId));
+}
+
+async function listVisibleMeals(apiKey: string, jwt: string, userId: string) {
+  if (!mealsTableId) return [];
   const circles = await getCirclesForUser(apiKey, jwt, userId);
-  return circles.some((circle) => mealBelongsToCircle(meal, circle));
+  const meals: MealRow[] = [];
+  let cursor: string | undefined;
+  while (true) {
+    const queries = [Query.orderDesc('date'), Query.limit(100)];
+    if (cursor) queries.push(Query.cursorAfter(cursor));
+    const { rows } = await appwriteRequest<{ rows: MealRow[] }>(
+      withQueries(tablePath(mealsTableId), queries), { jwt }
+    );
+    meals.push(...rows.filter((meal) => mealIsVisible(meal, userId, circles)));
+    if (rows.length < 100) return meals;
+    cursor = rows.at(-1)?.$id;
+  }
+}
+
+async function resolveMealSharing(
+  apiKey: string, jwt: string, userId: string, input: Record<string, unknown>, existing?: MealRow
+) {
+  const prior = mealAccess(existing?.$permissions);
+  const isPrivate = typeof input.isPrivate === 'boolean' ? input.isPrivate : prior.isPrivate;
+  if (!Array.isArray(input.groupIds) && input.circle === undefined && existing) {
+    return { ...prior, isPrivate, circle: isPrivate ? existing.circle : '' };
+  }
+  const ids = Array.isArray(input.groupIds) ? [...new Set(input.groupIds)] : undefined;
+  const legacyName = String(input.circle || '');
+  const available = ids?.length || legacyName ? await getCirclesForUser(apiKey, jwt, userId) : [];
+  const selected = ids
+    ? ids.map((id) => available.find((circle) => circle.$id === id))
+    : legacyName ? [available.find((circle) => circle.name === legacyName)] : [];
+  if (selected.some((circle) => !circle)) {
+    throw Object.assign(new Error('You do not have access to that group.'), { status: 403 });
+  }
+  return {
+    isPrivate,
+    groupIds: selected.map((circle) => circle!.$id),
+    circle: isPrivate ? selected[0]?.name ?? '' : ''
+  };
+}
+
+async function restrictMealAssets(apiKey: string, meal: MealRow) {
+  // The Worker checks the parent meal before serving photos or ratings.
+  // Remove legacy direct grants before changing who can see that meal.
+  if (bucketId && meal.imageId) {
+    await appwriteRequest(`/storage/buckets/${pathPart(bucketId)}/files/${pathPart(meal.imageId)}`, {
+      method: 'PUT', apiKey, body: { permissions: mealPermissions(meal.ownerId) }
+    }).catch((error: AppwriteError) => {
+      if (error.status !== 404) throw error;
+    });
+  }
+  if (ratingsTableId) {
+    const ratings = await listAllRows<Row>(apiKey, ratingsTableId, [Query.equal('mealId', meal.$id)]);
+    await Promise.all(ratings.map((rating) => updateRow(apiKey, ratingsTableId!, rating.$id, undefined,
+      mealPermissions(String(rating.ownerId || meal.ownerId)))));
+  }
 }
 
 async function uploadFile(apiKey: string, file: File, permissions: string[]) {
@@ -296,7 +339,8 @@ async function handleOperation(
   file: File | null,
   user: User,
   jwt: string,
-  apiKey: string
+  apiKey: string,
+  onMealSave?: () => void
 ) {
   const userId = user.$id;
 
@@ -463,16 +507,6 @@ async function handleOperation(
       membership = created;
     }
     await updateRow(apiKey, circlesTableId, circleId, undefined, circlePermissions(userId, circleId));
-    const meals = (await listAllRows<MealRow>(apiKey, mealsTableId, [Query.equal('circle', circle.name), Query.equal('ownerId', userId)]))
-      .filter((meal) => mealBelongsToCircle(meal, circle));
-    await Promise.all(meals.map(async (meal) => {
-      await updateRow(apiKey, mealsTableId, meal.$id, undefined, mealPermissions(userId, circleId));
-      if (bucketId && meal.imageId) {
-        await appwriteRequest(`/storage/buckets/${pathPart(bucketId)}/files/${pathPart(meal.imageId)}`, {
-          method: 'PUT', apiKey, body: { permissions: filePermissions(userId, circleId) }
-        });
-      }
-    }));
     const notification = await createRow<Row>(apiKey, notificationsTableId, ID.unique(), {
       recipientId: profile.$id,
       type: 'group-invite',
@@ -488,16 +522,24 @@ async function handleOperation(
 
   if (operation === 'list-meals') {
     if (!mealsTableId) return [];
-    const circles = await getCirclesForUser(apiKey, jwt, userId);
-    const queries = [Query.equal('ownerId', userId)];
-    const ownedRows = await listAllRows<MealRow>(apiKey, mealsTableId, queries);
-    const groupNames = [...new Set(circles.map((circle) => circle.name).filter(Boolean))];
-    const sharedRows = groupNames.length
-      ? await listAllRows<MealRow>(apiKey, mealsTableId, [Query.equal('circle', groupNames)])
-      : [];
-    const byId = new Map<string, MealRow>();
-    [...ownedRows, ...sharedRows.filter((row) => circles.some((circle) => mealBelongsToCircle(row, circle)))].forEach((row) => byId.set(row.$id, row));
-    return [...byId.values()].sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    const meals = await listVisibleMeals(apiKey, jwt, userId);
+    if (!args.includeRatings || !ratingsTableId) return meals;
+
+    // Load ratings for the already-authorized dishes in batches to keep query URLs short.
+    const ratingsByMeal = new Map<string, MealRatingRow[]>();
+    for (let start = 0; start < meals.length; start += 25) {
+      const ids = meals.slice(start, start + 25).map((meal) => meal.$id);
+      const ratings = await listAllRows<MealRatingRow>(apiKey, ratingsTableId, [
+        Query.equal('mealId', ids),
+        Query.orderDesc('$createdAt')
+      ]);
+      for (const rating of ratings) {
+        const group = ratingsByMeal.get(rating.mealId);
+        if (group) group.push(rating);
+        else ratingsByMeal.set(rating.mealId, [rating]);
+      }
+    }
+    return meals.map((meal) => ({ ...meal, ratings: ratingsByMeal.get(meal.$id) ?? [] }));
   }
 
   if (operation === 'list-ratings') {
@@ -510,47 +552,25 @@ async function handleOperation(
   }
 
   if (operation === 'migrate-meal-permissions') {
-    if (!mealsTableId) return null;
-    const circles = await getCirclesForUser(apiKey, jwt, userId);
-    const rows = await listAllRows<MealRow>(apiKey, mealsTableId, [Query.equal('ownerId', userId)]);
-    await Promise.all(rows.map(async (row) => {
-      const matchingCircles = circles.filter((circle) => circle.name === row.circle);
-      const existingGroup = matchingCircles.find((circle) => mealBelongsToCircle(row, circle));
-      const group = existingGroup ?? (matchingCircles.length === 1 ? matchingCircles[0] : undefined);
-      const permissions = mealPermissions(userId, group?.$id);
-      await updateRow(apiKey, mealsTableId, row.$id, undefined, permissions);
-      if (bucketId && row.imageId) {
-        await appwriteRequest(`/storage/buckets/${pathPart(bucketId)}/files/${pathPart(row.imageId)}`, {
-          method: 'PUT', apiKey, body: { permissions: filePermissions(userId, group?.$id) }
-        });
-      }
-      if (ratingsTableId) {
-        const ratings = await listAllRows<Row>(apiKey, ratingsTableId, [Query.equal('mealId', row.$id)]);
-        await Promise.all(ratings.map((rating) => updateRow(apiKey, ratingsTableId!, rating.$id, undefined,
-          ratingPermissions(String(rating.ownerId || userId), group?.$id))));
-      }
-    }));
+    // Older clients still invoke this operation. Existing grants are authoritative.
     return null;
   }
 
   if (operation === 'create-meal') {
     if (!mealsTableId) return null;
     const meal = args.meal as Record<string, unknown>;
-    const circleName = String(meal.circle || '');
-    const circles = circleName ? await getCirclesForUser(apiKey, jwt, userId) : [];
-    const requestedTeamId = String(args.groupTeamId || '');
-    const circle = circleName ? (circles.find((item) => item.$id === requestedTeamId) ?? circles.find((item) => item.name === circleName)) : undefined;
-    if (circleName && circle?.name !== circleName) throw Object.assign(new Error('You do not have access to that group.'), { status: 403 });
-    if (circleName && !circle) throw Object.assign(new Error('You do not have access to that group.'), { status: 403 });
+    const sharing = await resolveMealSharing(apiKey, jwt, userId, meal);
+    const permissions = mealPermissions(userId, sharing.groupIds, sharing.isPrivate);
     const profile = profilesTableId ? await getRowOrNull<ProfileRow>(apiKey, profilesTableId, userId) : null;
     let imageId = '';
-    if (file) imageId = (await uploadFile(apiKey, file, filePermissions(userId, circle?.$id))).$id;
+    if (file) imageId = (await uploadFile(apiKey, file, mealPermissions(userId))).$id;
+    onMealSave?.();
     const data = {
       name: String(meal.name || ''),
       date: String(meal.date || ''),
       recipe: String(meal.recipe || ''),
       note: String(meal.note || ''),
-      circle: circleName,
+      circle: sharing.circle,
       imageId,
       addedBy: profile?.displayName || user.name,
       ownerId: userId,
@@ -558,11 +578,11 @@ async function handleOperation(
     };
     const rowId = ID.unique();
     try {
-      return await createRow(apiKey, mealsTableId, rowId, data, mealPermissions(userId, circle?.$id));
+      return await createRow(apiKey, mealsTableId, rowId, data, permissions);
     } catch (error) {
       if (String((error as Error).message).toLowerCase().includes('dietarytags')) {
         const { dietaryTags: _tags, ...legacyData } = data;
-        return createRow(apiKey, mealsTableId, rowId, legacyData, mealPermissions(userId, circle?.$id));
+        return createRow(apiKey, mealsTableId, rowId, legacyData, permissions);
       }
       if (imageId) await deleteFile(apiKey, imageId).catch(() => undefined);
       throw error;
@@ -575,24 +595,28 @@ async function handleOperation(
     const existing = await getRow<MealRow>(apiKey, mealsTableId, mealId);
     if (existing.ownerId !== userId) throw Object.assign(new Error('You can only edit your own meals.'), { status: 403 });
     const data = args.data as Record<string, unknown>;
-    const circleName = String(data.circle ?? existing.circle ?? '');
-    const circles = circleName ? await getCirclesForUser(apiKey, jwt, userId) : [];
-    const requestedTeamId = String(args.groupTeamId || '');
-    const circle = circleName ? (circles.find((item) => item.$id === requestedTeamId) ?? circles.find((item) => item.name === circleName)) : undefined;
-    if (circleName && circle?.name !== circleName) throw Object.assign(new Error('You do not have access to that group.'), { status: 403 });
-    if (circleName && !circle) throw Object.assign(new Error('You do not have access to that group.'), { status: 403 });
-    const imageId = file ? (await uploadFile(apiKey, file, filePermissions(userId, circle?.$id))).$id : undefined;
+    const sharing = await resolveMealSharing(apiKey, jwt, userId, data, existing);
+    const before = mealAccess(existing.$permissions);
+    const permissions = mealPermissions(userId, sharing.groupIds, sharing.isPrivate);
+    if (before.isPrivate !== sharing.isPrivate ||
+      before.groupIds.length !== sharing.groupIds.length ||
+      before.groupIds.some((id) => !sharing.groupIds.includes(id))) {
+      await restrictMealAssets(apiKey, existing);
+    }
+    const imageId = file ? (await uploadFile(apiKey, file, mealPermissions(userId))).$id : undefined;
+    onMealSave?.();
     const allowedFields = ['name', 'date', 'recipe', 'note', 'circle', 'dietaryTags'];
     const updateData = Object.fromEntries(Object.entries(data).filter(([key]) => allowedFields.includes(key)));
+    updateData.circle = sharing.circle;
     if (imageId) updateData.imageId = imageId;
     try {
-      const updated = await updateRow(apiKey, mealsTableId, mealId, updateData, mealPermissions(userId, circle?.$id));
+      const updated = await updateRow(apiKey, mealsTableId, mealId, updateData, permissions);
       if (imageId && existing.imageId) await deleteFile(apiKey, existing.imageId).catch(() => undefined);
       return updated;
     } catch (error) {
       if (String((error as Error).message).toLowerCase().includes('dietarytags') && 'dietaryTags' in updateData) {
         delete updateData.dietaryTags;
-        const updated = await updateRow(apiKey, mealsTableId, mealId, updateData, mealPermissions(userId, circle?.$id));
+        const updated = await updateRow(apiKey, mealsTableId, mealId, updateData, permissions);
         if (imageId && existing.imageId) await deleteFile(apiKey, existing.imageId).catch(() => undefined);
         return updated;
       }
@@ -613,12 +637,20 @@ async function handleOperation(
 
   if (operation === 'unassign-meals') {
     if (!mealsTableId) return null;
-    const groupName = String(args.groupName || '');
-    const circle = (await getCirclesForUser(apiKey, jwt, userId)).find((item) => item.name === groupName);
+    const groupId = String(args.groupId || '');
+    const available = await getCirclesForUser(apiKey, jwt, userId);
+    const circle = available.find((item) => groupId ? item.$id === groupId : item.name === args.groupName);
     if (!circle || circle.ownerId !== userId) throw Object.assign(new Error('Only the group admin can unassign its meals.'), { status: 403 });
-    const rows = (await listAllRows<MealRow>(apiKey, mealsTableId, [Query.equal('circle', groupName), Query.equal('ownerId', userId)]))
-      .filter((row) => mealBelongsToCircle(row, circle));
-    await Promise.all(rows.map((row) => updateRow(apiKey, mealsTableId, row.$id, { circle: '' }, mealPermissions(userId))));
+    const meals = await listVisibleMeals(apiKey, jwt, userId);
+    await Promise.all(meals.filter((meal) => mealBelongsToCircle(meal, circle)).map(async (meal) => {
+      const { groupIds, isPrivate } = mealAccess(meal.$permissions);
+      const remaining = groupIds.filter((id) => id !== circle.$id);
+      await restrictMealAssets(apiKey, meal);
+      const legacyName = meal.circle === circle.name
+        ? available.find((group) => group.$id === remaining[0])?.name ?? ''
+        : meal.circle;
+      await updateRow(apiKey, mealsTableId!, meal.$id, { circle: legacyName }, mealPermissions(meal.ownerId, remaining, isPrivate));
+    }));
     return null;
   }
 
@@ -629,7 +661,6 @@ async function handleOperation(
     if (!await canAccessMeal(apiKey, jwt, userId, meal)) throw Object.assign(new Error('You do not have access to this meal.'), { status: 403 });
     const rating = args.rating as Record<string, unknown>;
     const existing = await listRows<Row>(apiKey, ratingsTableId, [Query.equal('mealId', mealId), Query.equal('ownerId', userId), Query.limit(1)]);
-    const group = meal.circle ? (await getCirclesForUser(apiKey, jwt, userId)).find((circle) => mealBelongsToCircle(meal, circle)) : undefined;
     const profile = profilesTableId ? await getRowOrNull<ProfileRow>(apiKey, profilesTableId, userId) : null;
     const data: Record<string, unknown> = {
       mealId,
@@ -642,8 +673,8 @@ async function handleOperation(
       review: String(rating.review || '').trim()
     };
     const write = (value: Record<string, unknown>) => existing.rows[0]
-      ? updateRow(apiKey, ratingsTableId, existing.rows[0].$id, value, ratingPermissions(userId, group?.$id))
-      : createRow(apiKey, ratingsTableId, ID.unique(), value, ratingPermissions(userId, group?.$id));
+      ? updateRow(apiKey, ratingsTableId, existing.rows[0].$id, value, mealPermissions(userId))
+      : createRow(apiKey, ratingsTableId, ID.unique(), value, mealPermissions(userId));
     const variant = { ...data };
     while (true) {
       try {
@@ -651,7 +682,7 @@ async function handleOperation(
         return saved;
       } catch (error) {
         const message = String((error as Error).message).toLowerCase();
-        if (message.includes('review') && 'review' in variant) {
+        if (/\breview\b/.test(message) && /unknown|not found|does not exist/.test(message) && 'review' in variant) {
           delete variant.review;
           continue;
         }
@@ -674,6 +705,35 @@ async function handleOperation(
   }
 
   throw Object.assign(new Error('Unsupported data operation.'), { status: 400 });
+}
+
+function streamMealSave(save: (onMealSave: () => void) => Promise<unknown>) {
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (event: MealSaveEvent<unknown>) => {
+        if (!cancelled) controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+      };
+      try {
+        const result = await save(() => send({ type: 'saving-meal' }));
+        send({ type: 'result', result });
+      } catch (error) {
+        send({
+          type: 'error',
+          error: (error as AppwriteError).message || 'Private Appwrite operation failed.'
+        });
+      } finally {
+        if (!cancelled) controller.close();
+      }
+    },
+    cancel() {
+      cancelled = true;
+    }
+  });
+  return new Response(body, {
+    headers: { 'Content-Type': mealSaveStreamType, 'Cache-Control': 'no-store, no-transform' }
+  });
 }
 
 export const POST: RequestHandler = async (event) => {
@@ -702,6 +762,12 @@ export const POST: RequestHandler = async (event) => {
       const payload = await event.request.json() as { operation?: string; args?: Record<string, unknown> };
       operation = String(payload.operation || '');
       args = payload.args || {};
+    }
+    if (file && (operation === 'create-meal' || operation === 'update-meal')
+      && event.request.headers.get('Accept') === mealSaveStreamType) {
+      return streamMealSave((onMealSave) =>
+        handleOperation(operation, args, file, user, jwt, apiKey!, onMealSave)
+      );
     }
     const result = await handleOperation(operation, args, file, user, jwt, apiKey!);
     return json({ result }, { headers: { 'Cache-Control': 'no-store' } });
@@ -735,12 +801,20 @@ export const GET: RequestHandler = async (event) => {
       `/storage/buckets/${pathPart(bucketId)}/files/${pathPart(fileId)}`,
       { apiKey }
     );
-    const canReadAsOwner = file.$permissions?.includes(Permission.read(Role.user(user.$id))) ?? false;
-    const memberships = canReadAsOwner ? { teams: [] as Array<{ $id: string; name: string }> } : await userTeams(jwt);
-    const canReadAsTeam = memberships.teams.some((team) =>
-      file.$permissions?.includes(Permission.read(Role.team(team.$id))) ?? false
-    );
-    if (!canReadAsOwner && !canReadAsTeam) {
+    const mealId = event.url.searchParams.get('mealId')?.trim();
+    let canRead: boolean;
+    if (mealId) {
+      const meal = mealsTableId ? await getRowOrNull<MealRow>(apiKey!, mealsTableId, mealId) : null;
+      canRead = meal?.imageId === fileId && await canAccessMeal(apiKey!, jwt, user.$id, meal);
+    } else {
+      // Older recipe clients and profile photos still use standalone file grants.
+      canRead = file.$permissions?.includes(Permission.read(Role.user(user.$id))) ?? false;
+      if (!canRead) {
+        const memberships = await userTeams(jwt);
+        canRead = memberships.teams.some((team) => file.$permissions?.includes(Permission.read(Role.team(team.$id))));
+      }
+    }
+    if (!canRead) {
       throw Object.assign(new Error('Image not found.'), { status: 404 });
     }
 

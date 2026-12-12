@@ -1,3 +1,12 @@
+export const mealSaveStreamType = 'application/x-ndjson';
+
+export type MealSavePhase = 'uploading-image' | 'saving-meal';
+
+export type MealSaveEvent<T> =
+  | { type: 'saving-meal' }
+  | { type: 'result'; result: T }
+  | { type: 'error'; error: string };
+
 export type Rating = {
   id: string;
   name: string;
@@ -78,6 +87,9 @@ export type Meal = {
   recipeData?: StructuredRecipe;
   note: string;
   circle: string;
+  groupId?: string;
+  groupIds?: string[];
+  isPrivate?: boolean;
   addedBy: string;
   ratings: Rating[];
   accent: string;
@@ -91,7 +103,8 @@ export type NewMeal = {
   recipe: string;
   recipeData: StructuredRecipe;
   note: string;
-  circle: string;
+  groupIds: string[];
+  isPrivate: boolean;
   image: string;
   dietaryTags: DietaryTag[];
 };

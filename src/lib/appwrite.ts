@@ -1,6 +1,8 @@
 import * as Appwrite from 'appwrite';
 import type { Models } from 'appwrite';
+import { mealAccess, mealPermissions as sharingPermissions } from '$lib/meal-access';
 import type { AppNotification, Circle, CircleMember, Meal, Rating, UserProfile } from '$lib/types';
+import { mealSaveStreamType, type MealSaveEvent, type MealSavePhase } from '$lib/types';
 
 const { Account, Client, ID, Query, Storage, TablesDB, Teams } = Appwrite;
 
@@ -34,11 +36,41 @@ const storage = new Storage(client);
 const teams = new Teams(client);
 const usePrivateServerData = appEnvironment === 'production';
 
-async function privateData<T>(operation: string, args: Record<string, unknown> = {}, file?: File) {
+async function readMealSave<T>(body: ReadableStream<Uint8Array>, onPhase: (phase: MealSavePhase) => void) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const event = JSON.parse(line) as MealSaveEvent<T>;
+        if (event.type === 'saving-meal') onPhase(event.type);
+        else if (event.type === 'result') return event.result;
+        else if (event.type === 'error') throw new Error(event.error);
+      }
+    }
+    throw new Error('The recipe save request ended before a result was received.');
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function privateData<T>(
+  operation: string,
+  args: Record<string, unknown> = {},
+  file?: File,
+  onPhase?: (phase: MealSavePhase) => void
+) {
   const session = await account.createJWT();
   const headers = new Headers({ Authorization: `Bearer ${session.jwt}` });
   let body: BodyInit;
   if (file) {
+    if (onPhase) headers.set('Accept', mealSaveStreamType);
     const form = new FormData();
     form.set('payload', JSON.stringify({ operation, args }));
     form.set('file', file, file.name || 'upload');
@@ -48,18 +80,17 @@ async function privateData<T>(operation: string, args: Record<string, unknown> =
     body = JSON.stringify({ operation, args });
   }
   const response = await fetch('/api/private-data', { method: 'POST', headers, body });
+  if (onPhase && response.ok && response.body
+    && response.headers.get('Content-Type')?.startsWith(mealSaveStreamType)) {
+    return readMealSave<T>(response.body, onPhase);
+  }
   const payload = await response.json().catch(() => ({})) as { result?: T; error?: string };
-  if (!response.ok) throw new Error(payload.error || `Private Appwrite request failed (${response.status}).`);
+  if (!response.ok) {
+    throw Object.assign(new Error(payload.error || `Private Appwrite request failed (${response.status}).`), {
+      status: response.status
+    });
+  }
   return payload.result as T;
-}
-
-function mealPermissions(ownerId: string, groupTeamId?: string) {
-  return [
-    Appwrite.Permission.read(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.update(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.delete(Appwrite.Role.user(ownerId)),
-    ...(groupTeamId ? [Appwrite.Permission.read(Appwrite.Role.team(groupTeamId))] : [])
-  ];
 }
 
 function groupPermissions(ownerId: string, groupTeamId: string) {
@@ -68,33 +99,6 @@ function groupPermissions(ownerId: string, groupTeamId: string) {
     Appwrite.Permission.update(Appwrite.Role.user(ownerId)),
     Appwrite.Permission.delete(Appwrite.Role.user(ownerId)),
     Appwrite.Permission.read(Appwrite.Role.team(groupTeamId))
-  ];
-}
-
-function mealPermissionsForMembers(ownerId: string, groupTeamId?: string) {
-  return [
-    Appwrite.Permission.read(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.update(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.delete(Appwrite.Role.user(ownerId)),
-    ...(groupTeamId ? [Appwrite.Permission.read(Appwrite.Role.team(groupTeamId))] : [])
-  ];
-}
-
-function ratingPermissions(ownerId: string, groupTeamId?: string) {
-  return [
-    Appwrite.Permission.read(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.update(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.delete(Appwrite.Role.user(ownerId)),
-    ...(groupTeamId ? [Appwrite.Permission.read(Appwrite.Role.team(groupTeamId))] : [])
-  ];
-}
-
-function ratingPermissionsForMembers(ownerId: string, groupTeamId?: string) {
-  return [
-    Appwrite.Permission.read(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.update(Appwrite.Role.user(ownerId)),
-    Appwrite.Permission.delete(Appwrite.Role.user(ownerId)),
-    ...(groupTeamId ? [Appwrite.Permission.read(Appwrite.Role.team(groupTeamId))] : [])
   ];
 }
 
@@ -391,9 +395,9 @@ export function profileImagePreview(imageId?: string) {
   return storage.getFileView(bucketId, imageId);
 }
 
-function imageFor(imageId?: string) {
+function imageFor(imageId: string | undefined, mealId: string) {
   if (!imageId || !bucketId) return '';
-  if (usePrivateServerData) return `private-appwrite-file:${imageId}`;
+  if (usePrivateServerData) return `private-appwrite-file:${imageId}:${mealId}`;
   // Appwrite Cloud image transformations require a paid plan. Uploaded meal
   // files are already resized and compressed before upload, so use the free
   // file-view endpoint for reliable rendering on every environment.
@@ -409,10 +413,12 @@ function imageFor(imageId?: string) {
 export async function loadAppwriteImagePreview(src: string) {
   if (!src) return null;
   try {
-    const privateFile = src.match(/^private-appwrite-file:(.+)$/);
+    const privateFile = src.match(/^private-appwrite-file:([^:]+)(?::([^:]+))?$/);
     if (privateFile) {
       const session = await account.createJWT();
-      const response = await fetch(`/api/private-data?fileId=${encodeURIComponent(privateFile[1])}`, {
+      const params = new URLSearchParams({ fileId: privateFile[1] });
+      if (privateFile[2]) params.set('mealId', privateFile[2]);
+      const response = await fetch(`/api/private-data?${params}`, {
         headers: { Authorization: `Bearer ${session.jwt}` }
       });
       if (!response.ok) return null;
@@ -449,8 +455,8 @@ function missingDietaryTagsAttribute(error: unknown) {
 
 function missingReviewAttribute(error: unknown) {
   return error instanceof Appwrite.AppwriteException
-    && error.message.toLowerCase().includes('review')
-    && /attribute|column|unknown|not found|does not exist/i.test(error.message);
+    && /\breview\b/i.test(error.message)
+    && /unknown|not found|does not exist/i.test(error.message);
 }
 
 function mapRating(row: RatingRow): Rating {
@@ -470,10 +476,11 @@ function mapMeal(row: MealRow): Meal {
     id: row.$id,
     name: row.name,
     date: row.date,
-    image: imageFor(row.imageId),
+    image: imageFor(row.imageId, row.$id),
     recipe: row.recipe || '',
     note: row.note || '',
     circle: row.circle,
+    ...mealAccess(row.$permissions),
     addedBy: row.addedBy,
     ratings: [],
     accent: '#287344',
@@ -482,69 +489,42 @@ function mapMeal(row: MealRow): Meal {
   };
 }
 
-export async function listAppwriteMeals(ownerId: string, accessibleGroupNames: string[]) {
+export async function listAppwriteMeals(ownerId: string, accessibleGroups: Circle[]) {
   if (!dataConfigured || !databaseId || !mealsTableId) return [];
   if (usePrivateServerData) {
-    const rows = await privateData<MealRow[]>('list-meals');
-    const meals = rows.map(mapMeal);
-    return Promise.all(meals.map(async (meal) => ({
-      ...meal,
-      ratings: await listAppwriteRatings(meal.id)
+    const rows = await privateData<(MealRow & { ratings?: RatingRow[] })[]>('list-meals', { includeRatings: true });
+    return Promise.all(rows.map(async (row) => ({
+      ...mapMeal(row),
+      ratings: row.ratings ? row.ratings.map(mapRating) : await listAppwriteRatings(row.$id)
     })));
   }
-  const response = await tablesDB.listRows<MealRow>({
-    databaseId,
-    tableId: mealsTableId,
-    queries: [Query.orderDesc('date'), Query.limit(100)]
-  });
-  const allowedGroups = new Set(accessibleGroupNames);
-  const meals = response.rows
-    .filter((row) => row.ownerId === ownerId || allowedGroups.has(row.circle))
-    .map(mapMeal);
+  const rows: MealRow[] = [];
+  let cursor: string | undefined;
+  while (true) {
+    const response = await tablesDB.listRows<MealRow>({
+      databaseId,
+      tableId: mealsTableId,
+      queries: [
+        Query.orderDesc('date'),
+        Query.limit(100),
+        ...(cursor ? [Query.cursorAfter(cursor)] : [])
+      ]
+    });
+    rows.push(...response.rows);
+    if (response.rows.length < 100) break;
+    cursor = response.rows.at(-1)?.$id;
+  }
+  const allowedIds = new Set(accessibleGroups.map((circle) => circle.id));
+  const meals = rows.map(mapMeal).filter((meal) =>
+    meal.ownerId === ownerId || meal.isPrivate === false ||
+    meal.groupIds?.some((id) => allowedIds.has(id))
+  );
   return Promise.all(
     meals.map(async (meal) => ({
       ...meal,
       ratings: await listAppwriteRatings(meal.id)
     }))
   );
-}
-
-export async function migrateOwnedMealPermissions(ownerId: string) {
-  if (!dataConfigured || !databaseId || !mealsTableId) return;
-  if (usePrivateServerData) {
-    await privateData<null>('migrate-meal-permissions');
-    return;
-  }
-  const memberships = await teams.list();
-  const teamByName = new Map(memberships.teams.map((team) => [team.name, team.$id]));
-  let offset = 0;
-  while (true) {
-    const response = await tablesDB.listRows<MealRow>({
-      databaseId,
-      tableId: mealsTableId,
-      queries: [Query.equal('ownerId', ownerId), Query.limit(100), Query.offset(offset)]
-    });
-    await Promise.all(response.rows.map(async (row) => {
-      const groupTeamId = teamByName.get(row.circle);
-      const permissions = mealPermissionsForMembers(ownerId, groupTeamId);
-      const updates: Promise<unknown>[] = [tablesDB.updateRow<MealRow>({
-        databaseId,
-        tableId: mealsTableId,
-        rowId: row.$id,
-        permissions
-      })];
-      if (bucketId && row.imageId) {
-        updates.push(storage.updateFile({
-          bucketId,
-          fileId: row.imageId,
-          permissions
-        }));
-      }
-      return Promise.all(updates);
-    }));
-    if (response.rows.length < 100) return;
-    offset += response.rows.length;
-  }
 }
 
 export async function listAppwriteRatings(mealId: string) {
@@ -561,21 +541,29 @@ export async function listAppwriteRatings(mealId: string) {
   return response.rows.map(mapRating);
 }
 
-export async function createAppwriteMeal(meal: Meal, ownerId: string, imageFile?: File, groupTeamId?: string) {
+export async function createAppwriteMeal(
+  meal: Meal,
+  ownerId: string,
+  imageFile?: File,
+  onPhase?: (phase: MealSavePhase) => void
+) {
   if (!dataConfigured || !databaseId || !mealsTableId) return null;
   if (usePrivateServerData) {
-    return privateData<MealRow>('create-meal', { meal, groupTeamId }, imageFile);
+    if (imageFile) onPhase?.('uploading-image');
+    const { name, date, recipe, note, circle, dietaryTags, groupIds, isPrivate } = meal;
+    return privateData<MealRow>('create-meal', {
+      meal: { name, date, recipe, note, circle, dietaryTags, groupIds, isPrivate }
+    }, imageFile, onPhase);
   }
-  const teamsForUser = meal.circle && !groupTeamId ? await teams.list() : null;
-  const groupTeam = teamsForUser?.teams.find((team) => team.name === meal.circle);
-  const resolvedTeamId = groupTeamId ?? groupTeam?.$id;
-  const permissions = mealPermissionsForMembers(ownerId, resolvedTeamId);
+  const permissions = sharingPermissions(ownerId, meal.groupIds, meal.isPrivate);
   let imageId = '';
   try {
     if (imageFile && bucketId) {
+      onPhase?.('uploading-image');
       const uploaded = await storage.createFile(bucketId, ID.unique(), imageFile, permissions);
       imageId = uploaded.$id;
     }
+    onPhase?.('saving-meal');
     const row = {
       databaseId,
       tableId: mealsTableId,
@@ -609,25 +597,30 @@ export async function createAppwriteMeal(meal: Meal, ownerId: string, imageFile?
 export async function updateAppwriteMeal(
   mealId: string,
   ownerId: string,
-  data: Partial<Pick<Meal, 'name' | 'date' | 'recipe' | 'note' | 'circle' | 'dietaryTags'>>,
+  data: Partial<Pick<Meal, 'name' | 'date' | 'recipe' | 'note' | 'circle' | 'dietaryTags' | 'groupIds' | 'isPrivate'>>,
   imageFile?: File,
-  groupTeamId?: string
+  onPhase?: (phase: MealSavePhase) => void
 ) {
   if (!dataConfigured || !databaseId || !mealsTableId || mealId.startsWith('local-')) return null;
   if (usePrivateServerData) {
-    return privateData<MealRow>('update-meal', { mealId, data, groupTeamId }, imageFile);
+    if (imageFile) onPhase?.('uploading-image');
+    return privateData<MealRow>('update-meal', { mealId, data }, imageFile, onPhase);
   }
   const existing = await tablesDB.getRow<MealRow>({ databaseId, tableId: mealsTableId, rowId: mealId });
   if (existing.ownerId !== ownerId) throw new Error('You can only edit your own meals.');
-  const circle = data.circle ?? existing.circle;
-  const memberships = circle && !groupTeamId ? await teams.list() : null;
-  const groupTeam = memberships?.teams.find((team) => team.name === circle);
-  const resolvedTeamId = groupTeamId ?? groupTeam?.$id;
-  const permissions = mealPermissionsForMembers(ownerId, resolvedTeamId);
-  const imageId = imageFile && bucketId
-    ? (await storage.createFile(bucketId, ID.unique(), imageFile, permissions)).$id
-    : undefined;
-  const updateData = { ...data, ...(imageId ? { imageId } : {}) };
+  const { groupIds, isPrivate, ...mealData } = data;
+  const previous = mealAccess(existing.$permissions);
+  const permissions = sharingPermissions(ownerId, groupIds ?? previous.groupIds, isPrivate ?? previous.isPrivate);
+  if (!imageFile && bucketId && existing.imageId && (groupIds !== undefined || isPrivate !== undefined)) {
+    await storage.updateFile({ bucketId, fileId: existing.imageId, permissions });
+  }
+  let imageId: string | undefined;
+  if (imageFile && bucketId) {
+    onPhase?.('uploading-image');
+    imageId = (await storage.createFile(bucketId, ID.unique(), imageFile, permissions)).$id;
+  }
+  onPhase?.('saving-meal');
+  const updateData = { ...mealData, ...(imageId ? { imageId } : {}) };
   try {
     const updated = await tablesDB.updateRow<MealRow>({
       databaseId,
@@ -675,38 +668,15 @@ export async function deleteAppwriteMeal(mealId: string, ownerId: string) {
   return result;
 }
 
-export async function unassignAppwriteMealsFromGroup(groupName: string, ownerId: string) {
-  if (!dataConfigured || !databaseId || !mealsTableId) return;
-  if (usePrivateServerData) {
-    await privateData<null>('unassign-meals', { groupName });
-    return;
-  }
-  while (true) {
-    const response = await tablesDB.listRows<MealRow>({
-      databaseId,
-      tableId: mealsTableId,
-      queries: [
-        Query.equal('circle', groupName),
-        Query.equal('ownerId', ownerId),
-        Query.limit(100)
-      ]
-    });
-    if (!response.rows.length) return;
-    await Promise.all(response.rows.map((row) =>
-      tablesDB.updateRow<MealRow>({
-        databaseId,
-        tableId: mealsTableId,
-        rowId: row.$id,
-        data: { circle: '' }
-      })
-    ));
-  }
+export async function unassignAppwriteMealsFromGroup(groupId: string) {
+  if (!usePrivateServerData) return;
+  await privateData<null>('unassign-meals', { groupId });
 }
 
-export async function upsertAppwriteRating(mealId: string, rating: Rating, ownerId: string, groupTeamId?: string) {
+export async function upsertAppwriteRating(mealId: string, rating: Rating, ownerId: string, groupIds: string[] = []) {
   if (!dataConfigured || !databaseId || !ratingsTableId) return null;
   if (usePrivateServerData) {
-    return privateData<RatingRow>('upsert-rating', { mealId, rating, groupTeamId });
+    return privateData<RatingRow>('upsert-rating', { mealId, rating });
   }
 
   const existing = await tablesDB.listRows<RatingRow>({
@@ -725,7 +695,7 @@ export async function upsertAppwriteRating(mealId: string, rating: Rating, owner
     ownerId,
     review: rating.review?.trim() ?? ''
   };
-  const permissions = ratingPermissionsForMembers(ownerId, groupTeamId);
+  const permissions = sharingPermissions(ownerId, groupIds);
 
   const writeRating = (ratingData: Record<string, unknown>) => existing.rows[0]
     ? tablesDB.updateRow<RatingRow>({
@@ -901,16 +871,6 @@ export async function removeAppwriteCircleMember(circleId: string, membershipId:
   const target = memberships.find((membership) => membership.$id === membershipId);
   if (!target) throw new Error('That group member could not be found.');
   if (target.userId === circle.ownerId) throw new Error('The group admin cannot be removed.');
-  const mealRows = await tablesDB.listRows<MealRow>({ databaseId, tableId: mealsTableId, queries: [Query.equal('circle', circle.name), Query.equal('ownerId', circle.ownerId), Query.limit(100)] });
-  const ratingsByMeal = await Promise.all(mealRows.rows.map((meal) => tablesDB.listRows<RatingRow>({ databaseId, tableId: ratingsTableId, queries: [Query.equal('mealId', meal.$id), Query.limit(100)] })));
-  await Promise.all([
-    tablesDB.updateRow<CircleRow>({ databaseId, tableId: circlesTableId, rowId: circleId, permissions: groupPermissions(circle.ownerId, circleId) }),
-    ...mealRows.rows.flatMap((meal, index) => [
-      tablesDB.updateRow<MealRow>({ databaseId, tableId: mealsTableId, rowId: meal.$id, permissions: mealPermissionsForMembers(meal.ownerId, circleId) }),
-      ...(bucketId && meal.imageId ? [storage.updateFile({ bucketId, fileId: meal.imageId, permissions: mealPermissionsForMembers(meal.ownerId, circleId) })] : []),
-      ...ratingsByMeal[index].rows.map((rating) => tablesDB.updateRow<RatingRow>({ databaseId, tableId: ratingsTableId, rowId: rating.$id, permissions: ratingPermissionsForMembers(rating.ownerId, circleId) }))
-    ])
-  ]);
   await teams.deleteMembership({ teamId: circleId, membershipId });
 }
 
@@ -963,26 +923,6 @@ export async function inviteToAppwriteCircle(circleId: string, username: string,
     rowId: circleId,
     permissions: groupPermissions(inviterId, circleId)
   });
-  const meals = await tablesDB.listRows<MealRow>({
-    databaseId,
-    tableId: mealsTableId!,
-    queries: [Query.equal('circle', circle.name), Query.equal('ownerId', inviterId), Query.limit(100)]
-  });
-  await Promise.all(meals.rows.map(async (meal) => {
-    await tablesDB.updateRow<MealRow>({
-      databaseId,
-      tableId: mealsTableId!,
-      rowId: meal.$id,
-      permissions: mealPermissionsForMembers(inviterId, circleId)
-    });
-    if (bucketId && meal.imageId) {
-      await storage.updateFile({
-        bucketId,
-        fileId: meal.imageId,
-        permissions: mealPermissionsForMembers(inviterId, circleId)
-      });
-    }
-  }));
   const notification = await createAppwriteNotification({
     recipientId: profile.userId,
     type: 'group-invite',
