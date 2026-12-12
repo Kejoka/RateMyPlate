@@ -1,6 +1,6 @@
 import type { ImportedRecipePhoto } from '$lib/recipe-import';
 import { imageDimensionsFromData } from 'image-dimensions';
-import { readPublicResource } from './recipe-public-fetch';
+import { readMediaBytes, readPublicResource } from './recipe-public-fetch';
 
 export type RecipePhotoCandidate = {
   url: URL;
@@ -17,25 +17,8 @@ export async function fetchRecipePhoto(candidate: RecipePhotoCandidate, signal: 
       allowedHost: candidate.allowedHost,
       maxBytes
     }, async (response) => {
-      if (!response.body || Number(response.headers.get('Content-Length')) > maxBytes) return;
-      const reader = response.body.getReader();
-      const data = new Uint8Array(maxBytes);
-      let size = 0;
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (size + value.length > maxBytes) {
-            await reader.cancel();
-            return;
-          }
-          data.set(value, size);
-          size += value.length;
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      const bytes = data.subarray(0, size);
+      const bytes = await readMediaBytes(response, maxBytes);
+      if (!bytes) return;
       const image = imageDimensionsFromData(bytes);
       if (!image || Math.min(image.width, image.height) < 240 || image.width * image.height > 16_000_000) return;
       if (image.type !== 'jpeg' && image.type !== 'png' && image.type !== 'webp') return;

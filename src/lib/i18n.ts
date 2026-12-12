@@ -148,7 +148,7 @@ export const translations: Record<Language, Record<string, string>> = {
     recipeImportOutputLanguage: "Recipe language",
     recipeImportOriginalLanguage: "Keep original language",
     recipeImportPrivacy:
-      "Recipe content, requested changes, and candidate photos may be sent to a free AI provider.",
+      "Recipe content, requested changes, candidate photos, and public reel videos may be sent to a free AI provider.",
     recipeImportParse: "Parse recipe",
     recipeImportInProgress: "Parsing your recipe…",
     recipeImportBackground:
@@ -527,7 +527,7 @@ export const translations: Record<Language, Record<string, string>> = {
     recipeImportOutputLanguage: "Rezeptsprache",
     recipeImportOriginalLanguage: "Originalsprache beibehalten",
     recipeImportPrivacy:
-      "Rezeptinhalte, Änderungswünsche und mögliche Rezeptfotos können an einen kostenlosen KI-Anbieter gesendet werden.",
+      "Rezeptinhalte, Änderungswünsche sowie mögliche Rezeptfotos und öffentliche Reels können an einen kostenlosen KI-Anbieter gesendet werden.",
     recipeImportParse: "Rezept aus Text erstellen",
     recipeImportInProgress: "Dein Rezept wird ausgelesen …",
     recipeImportBackground:

@@ -1,6 +1,6 @@
 import type { RecipeImportLanguage } from '$lib/recipe-import';
 import { jsonRecord, parsePageJson, readCaptionTrack, readEmbedCaption, readRecipePage } from './recipe-page-content';
-import { fetchPublicRecipeResource, publicRecipeUrl } from './recipe-public-fetch';
+import { readMediaBytes, readPublicResource, fetchPublicRecipeResource, publicRecipeUrl } from './recipe-public-fetch';
 import type { RecipePhotoCandidate } from './recipe-photo';
 
 const htmlOptions = {
@@ -99,7 +99,42 @@ async function socialTranscript(page: ReturnType<typeof readRecipePage>, url: UR
   return '';
 }
 
-export async function fetchRecipeUrl(url: URL, language: RecipeImportLanguage, signal: AbortSignal) {
+type Transcriber = (audio: string) => Promise<unknown>;
+
+export function instagramVideo(html: string) {
+  // The embed stores its media metadata inside a second JSON string.
+  const escaped = html.match(/\\"video_url\\"\s*:\s*\\"([^"]{1,16000})\\"/)?.[1];
+  if (!escaped) return null;
+  const decoded = parsePageJson('"' + escaped + '"');
+  const media = typeof decoded === 'string' && parsePageJson('"' + decoded + '"');
+  const url = typeof media === 'string' && publicRecipeUrl(media, undefined, 8192);
+  return url && url.protocol === 'https:' && isSocialAsset(url.hostname, 'instagram') ? url : null;
+}
+
+async function reelTranscript(url: URL, signal: AbortSignal, transcribe: Transcriber) {
+  const maxBytes = 16 * 1024 * 1024;
+  try {
+    const audio = await readPublicResource(url, AbortSignal.any([signal, AbortSignal.timeout(15000)]), {
+      accept: 'video/mp4',
+      contentType: /^video\/mp4\b/i,
+      maxBytes,
+      allowedHost: (host) => isSocialAsset(host, 'instagram')
+    }, async (response) => {
+      const bytes = await readMediaBytes(response, maxBytes);
+      if (!bytes) return;
+      const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length);
+      if (buffer.toString('ascii', 4, 8) === 'ftyp') return buffer.toString('base64');
+    });
+    if (!audio || signal.aborted) return '';
+    const result = jsonRecord(await transcribe(audio));
+    return typeof result?.text === 'string' ? result.text.trim().slice(0, 6500) : '';
+  } catch {
+    console.warn('Instagram transcription unavailable');
+    return '';
+  }
+}
+
+export async function fetchRecipeUrl(url: URL, language: RecipeImportLanguage, signal: AbortSignal, transcribe?: Transcriber) {
   const pageSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
   const platform = socialPlatform(url);
   const postUrl = platform && socialPostUrl(url, platform);
@@ -114,7 +149,7 @@ export async function fetchRecipeUrl(url: URL, language: RecipeImportLanguage, s
   if (!platform) {
     if (!page) return null;
     const redirectedPlatform = socialPlatform(page.url);
-    if (redirectedPlatform) return fetchRecipeUrl(page.url, language, signal);
+    if (redirectedPlatform) return fetchRecipeUrl(page.url, language, signal, transcribe);
     const content = readRecipePage(page.text);
     return { source: url.href, text: content.text, photo: photoCandidate(content, page.url) };
   }
@@ -126,10 +161,15 @@ export async function fetchRecipeUrl(url: URL, language: RecipeImportLanguage, s
   const embedCaption = instagramEmbedPage ? readEmbedCaption(instagramEmbedPage.text) : '';
   const caption = embedCaption || content.text;
   const fallbackSignal = AbortSignal.any([signal, AbortSignal.timeout(5500)]);
-  const [fallbackCaption, transcript] = await Promise.all([
+  const [fallbackCaption, trackText] = await Promise.all([
     caption ? '' : socialEmbed(canonicalUrl, platform, fallbackSignal),
     socialTranscript(content, page?.url ?? canonicalUrl, platform, language, fallbackSignal)
   ]);
+  let transcript = trackText;
+  if (!transcript && transcribe && instagramEmbedPage) {
+    const video = instagramVideo(instagramEmbedPage.text);
+    if (video) transcript = await reelTranscript(video, signal, transcribe);
+  }
   signal.throwIfAborted();
   if (!page && !caption && !fallbackCaption && !transcript) return null;
   return {

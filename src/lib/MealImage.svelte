@@ -17,25 +17,18 @@
   } = $props();
 
   let failed = $state(false);
-  let previousSrc = '';
+  // A ratings refresh can replace the meal while its photo is still loading.
+  const imageSource = $derived(src);
   let displaySrc = $state('');
-  let objectUrl = '';
   let expanded = $state(false);
 
   $effect(() => {
-    const source = src;
-    if (source === previousSrc) return;
-    previousSrc = source;
+    const source = imageSource;
     failed = false;
     expanded = false;
     // Private production images are loaded through the authenticated Worker;
     // never hand the internal marker to the browser as an <img> URL.
     displaySrc = source.startsWith('private-appwrite-file:') ? '' : source;
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
-      objectUrl = '';
-    }
-
     let cancelled = false;
     let loadedObjectUrl = '';
     void loadAppwriteImagePreview(source).then((loadedSrc) => {
@@ -45,7 +38,7 @@
       }
       if (loadedSrc) {
         loadedObjectUrl = loadedSrc;
-        objectUrl = loadedObjectUrl;
+        failed = false;
         displaySrc = loadedSrc;
       }
     });
@@ -54,7 +47,6 @@
       cancelled = true;
       if (loadedObjectUrl) {
         URL.revokeObjectURL(loadedObjectUrl);
-        if (objectUrl === loadedObjectUrl) objectUrl = '';
       }
     };
   });
