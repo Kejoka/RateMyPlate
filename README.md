@@ -152,9 +152,11 @@ Group invites and Community use the tables named by `VITE_APPWRITE_PROFILES_TABL
 
 `Profiles` needs `userId` (string), `username` (string), `displayName` (string), and optional `changelogVersion` (string). The app uses each account's Appwrite user ID as both the row ID and `userId`. Add a unique index on `username` for exact lookup and prefix suggestions. The production Worker returns only the account ID, username and display name for discovery. Account preferences and profile photos stay private.
 
-`Notifications` needs `recipientId` (string), `type` (string), `senderId` (string), `senderName` (string), `circleId` (string), `circleName` (string), `membershipId` (optional string), and `read` (boolean). Add an index for `recipientId` and `$createdAt` (descending).
+`Notifications` needs `recipientId` (string), `type` (string), `senderId` (string), `senderName` (string), `circleId` (string), `circleName` (string), `membershipId` (optional string), `mealId` (optional string), and `read` (boolean). Add an index for `recipientId` and `$createdAt` (descending).
 
 Each active follow is one persistent `follow` notification with empty group fields and a deterministic row ID derived from the sender and recipient IDs. Marking it read leaves the relationship in place. Unfollowing removes the row. Exclude these rows from any notification cleanup. Follower and following lists are scoped to the signed-in user and include connections beyond the latest 50 notifications.
+
+When a user adds a public recipe, the app creates a `new-recipe` notification for each active follower. These notifications carry the recipe's row ID in `mealId`; private recipes never create follower notifications. The overview shows the latest public recipes from followed users, ordered by when they were added.
 
 Enable Row Security on both tables. In production, leave table-level permissions empty. Only the Worker writes follows, and both participants can read the row. The separate development project uses the browser SDK directly. Allow authenticated creates there. The development SDK cannot grant permissions to another user, so development follow events are readable by signed-in development accounts, deletable by the sender, and marked read locally. Keep test accounts separate from production.
 
@@ -162,7 +164,7 @@ Email/password Auth is enabled in both projects. The app opens on a real sign-in
 
 ## Product surface
 
-- Open **Community** to search by name or @username, follow people and browse recent public recipes from the people you follow. Open profiles from a recipe author, group member or follow notification. Select your own name or top avatar to see your recipes and connection lists.
+- Open **Community** to search by name or @username, follow people and browse recent public recipes from the people you follow. The overview also shows the latest recipes from followed users, and new public recipes create notifications. Open profiles from a recipe author, group member or follow notification. Select your own name or top avatar to see your recipes and connection lists.
 - Other people's profiles show only recipes with the signed-in users read grant. Private recipes remain in the owner's archive and any explicitly selected groups, even when the viewer follows the author.
 - Log a dish with its date, photo, optional structured recipe, group and note. Recipe data is stored in the existing `recipe` string as versioned JSON; older plain-text recipe links remain readable. Give the Appwrite string column enough capacity for a full recipe.
 - Build recipes with servings, custom ingredient categories, measured ingredients and ordered steps. Link ingredients into steps so the detail view can scale both the ingredient list and linked amounts for a chosen number of servings, with metric or imperial units.

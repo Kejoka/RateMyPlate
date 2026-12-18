@@ -1,7 +1,7 @@
 import * as Appwrite from 'appwrite';
 import type { Models } from 'appwrite';
 import { mealAccess, mealPermissions as sharingPermissions } from '$lib/meal-access';
-import { followId, followNotification, loadConnections, mapProfile, peopleQueries, type Connections } from '$lib/social';
+import { followId, followNotification, loadConnections, mapProfile, peopleQueries, recipeNotificationId, type Connections } from '$lib/social';
 import type { AppNotification, Circle, CircleMember, Meal, Rating, UserProfile } from '$lib/types';
 import { mealSaveStreamType, type MealSaveEvent, type MealSavePhase } from '$lib/types';
 
@@ -148,6 +148,7 @@ type NotificationRow = Models.Row & {
   circleId: string;
   circleName: string;
   membershipId?: string;
+  mealId?: string;
   read: boolean;
 };
 
@@ -384,6 +385,61 @@ export async function setFollowing(targetId: string, following: boolean) {
   return { following };
 }
 
+async function notifyAppwriteFollowersOfRecipe(meal: MealRow, ownerId: string) {
+  if (usePrivateServerData || mealAccess(meal.$permissions).isPrivate || !notificationsConfigured || !databaseId || !notificationsTableId) return;
+  try {
+    const followers: NotificationRow[] = [];
+    while (true) {
+      const { rows } = await tablesDB.listRows<NotificationRow>({
+        databaseId,
+        tableId: notificationsTableId,
+        queries: [
+          Query.equal('type', 'follow'), Query.equal('recipientId', ownerId),
+          Query.limit(100), Query.offset(followers.length)
+        ]
+      });
+      followers.push(...rows);
+      if (rows.length < 100) break;
+    }
+    for (let start = 0; start < followers.length; start += 20) {
+      await Promise.all(followers.slice(start, start + 20).map(async (follow) => {
+        const recipientId = follow.senderId;
+        if (!recipientId || recipientId === ownerId) return;
+        const rowId = await recipeNotificationId(meal.$id, recipientId);
+        try {
+          await tablesDB.createRow<NotificationRow>({
+            databaseId,
+            tableId: notificationsTableId,
+            rowId,
+            data: {
+              recipientId,
+              type: 'new-recipe',
+              senderId: ownerId,
+              senderName: meal.addedBy || ownerId,
+              circleId: '',
+              circleName: '',
+              mealId: meal.$id,
+              read: false
+            },
+            // Development is isolated and client writes cannot assign another
+            // account's row permissions. Readers still scope rows by recipientId.
+            permissions: [
+              Appwrite.Permission.read(Appwrite.Role.users()),
+              Appwrite.Permission.delete(Appwrite.Role.user(ownerId))
+            ]
+          });
+        } catch (error) {
+          if (!(error instanceof Appwrite.AppwriteException) || error.code !== 409) {
+            console.error('Could not notify a follower about a new recipe.', error);
+          }
+        }
+      }));
+    }
+  } catch (error) {
+    console.error('Could not load followers for a new recipe notification.', error);
+  }
+}
+
 function mapNotification(row: NotificationRow): AppNotification {
   return {
     id: row.$id,
@@ -394,6 +450,7 @@ function mapNotification(row: NotificationRow): AppNotification {
     circleId: row.circleId,
     circleName: row.circleName,
     membershipId: row.membershipId,
+    mealId: row.mealId,
     read: Boolean(row.read),
     createdAt: row.$createdAt
   };
@@ -412,7 +469,7 @@ export async function listAppwriteNotifications(userId: string) {
   });
   return response.rows.map((row) => {
     const item = mapNotification(row);
-    if (item.type === 'follow') item.read = localStorage.getItem(devReadKey(item)) === '1';
+    if (item.type === 'follow' || item.type === 'new-recipe') item.read = localStorage.getItem(devReadKey(item)) === '1';
     return item;
   });
 }
@@ -427,7 +484,7 @@ export async function markAppwriteNotificationRead(notification: AppNotification
   if (usePrivateServerData) {
     return privateData<NotificationRow | null>('mark-notification-read', { notificationId });
   }
-  if (notification.type === 'follow') {
+  if (notification.type === 'follow' || (!usePrivateServerData && notification.type === 'new-recipe')) {
     localStorage.setItem(devReadKey(notification), '1');
     return null;
   }
@@ -587,6 +644,7 @@ function mapMeal(row: MealRow): Meal {
     ratings: [],
     accent: '#287344',
     ownerId: row.ownerId,
+    createdAt: row.$createdAt,
     dietaryTags: (row.dietaryTags ?? []) as Meal['dietaryTags']
   };
 }
@@ -684,11 +742,15 @@ export async function createAppwriteMeal(
       permissions
     };
     try {
-      return await tablesDB.createRow<MealRow>(row);
+      const created = await tablesDB.createRow<MealRow>(row);
+      if (meal.isPrivate === false) await notifyAppwriteFollowersOfRecipe(created, ownerId);
+      return created;
     } catch (error) {
       if (!missingDietaryTagsAttribute(error)) throw error;
       const { dietaryTags: _dietaryTags, ...legacyData } = row.data;
-      return tablesDB.createRow<MealRow>({ ...row, data: legacyData });
+      const created = await tablesDB.createRow<MealRow>({ ...row, data: legacyData });
+      if (meal.isPrivate === false) await notifyAppwriteFollowersOfRecipe(created, ownerId);
+      return created;
     }
   } catch (error) {
     await removeStoredImage(imageId);
@@ -731,6 +793,7 @@ export async function updateAppwriteMeal(
       data: updateData,
       permissions
     });
+    if (before.isPrivate && isPrivate === false) await notifyAppwriteFollowersOfRecipe(updated, ownerId);
     if (imageId && existing.imageId && existing.imageId !== imageId) {
       await removeStoredImage(existing.imageId);
     }
@@ -746,6 +809,7 @@ export async function updateAppwriteMeal(
           data: legacyData,
           permissions
         });
+        if (before.isPrivate && isPrivate === false) await notifyAppwriteFollowersOfRecipe(updated, ownerId);
         if (imageId && existing.imageId && existing.imageId !== imageId) {
           await removeStoredImage(existing.imageId);
         }

@@ -48,6 +48,7 @@
     listAppwriteMeals,
     listAppwriteRatings,
     listAppwriteNotifications,
+    listConnections,
     loginWithEmail,
     ensureAppwriteProfile,
     getChangelogVersion,
@@ -440,6 +441,10 @@
   let userProfile = $state<UserProfile | null>(null);
   let notifications = $state<AppNotification[]>([]);
   let notificationRequest = 0;
+  let followingIds = $state<string[]>([]);
+  let followingLoaded = $state(false);
+  let followingFailed = $state(false);
+  let followingRequest = 0;
   let profileImageUrl = $state("");
   let profileImageObjectUrl = "";
   let profileImageLoadId = 0;
@@ -484,6 +489,10 @@
     if (!currentUser) {
       userProfile = null;
       notifications = [];
+      followingIds = [];
+      followingLoaded = true;
+      followingFailed = false;
+      followingRequest++;
       return;
     }
     try {
@@ -505,8 +514,39 @@
         showChangelog = true;
       }
     }
-    await refreshNotifications();
+    await Promise.all([refreshNotifications(), refreshFollowingIds()]);
     authUsername = "";
+  }
+
+  async function refreshFollowingIds() {
+    const userId = currentUser?.$id;
+    const request = ++followingRequest;
+    followingFailed = false;
+    if (!userId) {
+      followingIds = [];
+      followingLoaded = true;
+      return;
+    }
+    followingLoaded = false;
+    try {
+      const connections = await listConnections(userId);
+      if (request === followingRequest && currentUser?.$id === userId) {
+        followingIds = connections.following.map((person) => person.id);
+        followingLoaded = true;
+      }
+    } catch {
+      if (request === followingRequest && currentUser?.$id === userId) {
+        followingFailed = true;
+        followingLoaded = true;
+      }
+    }
+  }
+
+  function syncFollowingProfiles(people: UserProfile[]) {
+    followingRequest++;
+    followingIds = people.map((person) => person.id);
+    followingLoaded = true;
+    followingFailed = false;
   }
 
   async function refreshNotifications() {
@@ -656,6 +696,13 @@
     ),
   );
   const recentGroups = $derived(groupMealsByMonth([...discoverableMeals].sort(byNewest).slice(0, 8)));
+  const followedRecipes = $derived.by(() => {
+    const followed = new Set(followingIds);
+    return meals
+      .filter((meal) => meal.ownerId && followed.has(meal.ownerId) && meal.isPrivate === false && !meal.id.startsWith("local-"))
+      .sort((a, b) => (b.createdAt ?? b.date).localeCompare(a.createdAt ?? a.date))
+      .slice(0, 6);
+  });
   const topRecipes = $derived(
     discoverableMeals.filter((meal) => meal.ratings.length).sort(byHighestRating),
   );
@@ -1187,6 +1234,10 @@
       reviewDraft = "";
       userProfile = null;
       notifications = [];
+      followingIds = [];
+      followingLoaded = true;
+      followingFailed = false;
+      followingRequest++;
       setView("overview");
     }
   }
@@ -2200,7 +2251,7 @@
         {@render mealTags(meal, "card", parseRecipe(meal.recipe)?.foodCategory)}
         <span class="archive-meta"
           >{#if meal.isPrivate && meal.ownerId === currentUser?.$id}<LockKeyhole size={11} /> {t("privateRecipe")} <i>·</i>{/if}
-          {#if activeView === "community" && !profileId}{t("sharedBy", { name: meal.addedBy })} <i>·</i>{/if}
+          {#if (activeView === "community" && !profileId) || followingIds.includes(meal.ownerId ?? "")}{t("sharedBy", { name: meal.addedBy })} <i>·</i>{/if}
           {#if mealGroupLabels(meal).length}{mealGroupLabels(meal).join(", ")} <i>·</i>{/if}
           {t("ratingCount", {
             count: meal.ratings.length,
@@ -2598,6 +2649,7 @@
             onrecipes={refreshProfileRecipes}
             onphoto={handleProfileImage}
             photoBusy={profileBusy}
+            onfollowingchange={syncFollowingProfiles}
           >
             {#snippet recipeGrid(recipes: Meal[])}
               <div class="archive-meals">
@@ -2763,6 +2815,40 @@
               </div>
             </aside>
           </section>
+          {#if currentUser}
+            <section class="followed-section">
+              <div class="section-heading">
+                <div>
+                  <h2>{t("recentFollowingRecipes")}</h2>
+                  <p>{t("recentFollowingDescription")}</p>
+                </div>
+                <button class="text-button" onclick={() => showProfile(null)}
+                  >{t("discover")} <ArrowUpRight size={15} /></button
+                >
+              </div>
+              {#if followedRecipes.length}
+                <div class="archive-meals">
+                  {#each followedRecipes as meal (meal.id)}
+                    {@render archiveCard(meal)}
+                  {/each}
+                </div>
+              {:else if !followingLoaded}
+                <p class="followed-empty" role="status">{t("loadingFollowingRecipes")}</p>
+              {:else if followingFailed}
+                <div class="followed-empty" role="status">
+                  {t("followingRecipesUnavailable")}
+                  <button class="text-button" onclick={refreshFollowingIds}>{t("retrySocial")}</button>
+                </div>
+              {:else if followingIds.length === 0}
+                <div class="followed-empty">
+                  {t("noFollowedPeopleForRecipes")}
+                  <button class="text-button" onclick={() => showProfile(null)}>{t("discoverPeopleAction")}</button>
+                </div>
+              {:else}
+                <p class="followed-empty">{t("noRecentFollowingRecipes")}</p>
+              {/if}
+            </section>
+          {/if}
         {:else if activeView === "meals" || activeView === "group" || activeView === "recipes"}
           <section class="archive-view">
             <div class="view-toolbar">
@@ -3920,14 +4006,32 @@
                 showProfile(notification.senderId);
                 return;
               }
+              if (notification.type === "new-recipe") {
+                let recipe = notification.mealId
+                  ? meals.find((meal) => meal.id === notification.mealId && meal.isPrivate === false)
+                  : undefined;
+                if (!recipe) {
+                  await loadUserMeals();
+                  recipe = notification.mealId
+                    ? meals.find((meal) => meal.id === notification.mealId && meal.isPrivate === false)
+                    : undefined;
+                }
+                if (recipe) {
+                  setView("overview");
+                  selectMeal(recipe);
+                } else {
+                  setView("recipes");
+                }
+                return;
+              }
               await loadUserMeals();
               const circle = circles.find((group) => group.id === notification.circleId);
               if (circle) setView("group", circle.id);
             }}
           >
-            <span class="notification-icon"><Users size={14} /></span><span
+            <span class="notification-icon">{#if notification.type === "new-recipe"}<BookOpen size={14} />{:else}<Users size={14} />{/if}</span><span
               ><strong
-                >{t(notification.type === "follow" ? "followNotification" : "groupInviteNotification", {
+                >{t(notification.type === "follow" ? "followNotification" : notification.type === "new-recipe" ? "newRecipeNotification" : "groupInviteNotification", {
                   sender: notification.senderName,
                   group: notification.circleName,
                 })}</strong
@@ -4734,6 +4838,29 @@
     grid-template-columns: minmax(0, 1.47fr) minmax(285px, 0.72fr);
     gap: 30px;
     margin-top: 39px;
+  }
+  .followed-section {
+    margin-top: 34px;
+  }
+  .followed-section .section-heading {
+    align-items: end;
+  }
+  .followed-section .section-heading p {
+    margin: 5px 0 0;
+    color: #78877d;
+    font-size: 11px;
+  }
+  .followed-empty {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 18px;
+    border: 1px dashed #deded5;
+    border-radius: 12px;
+    color: #78877d;
+    background: #fffefa;
+    font-size: 12px;
   }
   .section-heading {
     display: flex;

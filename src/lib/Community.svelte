@@ -8,7 +8,7 @@
 
   let {
     viewerId, profileId, ownProfile, photo, language, meals, mealsLoading,
-    onprofile, onrecipes, onphoto, photoBusy, recipeGrid,
+    onprofile, onrecipes, onphoto, onfollowingchange, photoBusy, recipeGrid,
   }: {
     viewerId: string;
     profileId: string | null;
@@ -19,6 +19,7 @@
     mealsLoading: boolean;
     onprofile: (id: string | null) => void;
     onrecipes: (ownerId: string, recipes: Meal[]) => void;
+    onfollowingchange: (people: UserProfile[]) => void;
     onphoto: (event: Event) => void;
     photoBusy: boolean;
     recipeGrid: Snippet<[Meal[]]>;
@@ -68,7 +69,10 @@
       connectionsFailed = false;
       try {
         const value = await listConnections(id);
-        if (request === connectionRequest) connections = value;
+        if (request === connectionRequest) {
+          connections = value;
+          onfollowingchange(value.following);
+        }
       } catch {
         if (request === connectionRequest) connectionsFailed = true;
       }
@@ -132,6 +136,7 @@
       const result = await setFollowing(person.id, !following.has(person.id));
       const others = connections.following.filter((item) => item.id !== person.id);
       connections.following = result.following ? [person, ...others] : others;
+      onfollowingchange(connections.following);
     } catch {
       followFailed = true;
     } finally {

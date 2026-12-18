@@ -2,7 +2,7 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 import { ID, Permission, Query, Role } from 'appwrite';
 import { mealSaveStreamType, type MealSaveEvent } from '$lib/types';
 import { mealAccess, mealPermissions } from '$lib/meal-access';
-import { followId, followNotification, followPermissions, loadConnections, mapProfile, peopleQueries } from '$lib/social';
+import { followId, followNotification, followPermissions, loadConnections, mapProfile, peopleQueries, recipeNotificationId } from '$lib/social';
 
 const endpoint = import.meta.env.VITE_APPWRITE_ENDPOINT as string | undefined;
 const projectId = import.meta.env.VITE_APPWRITE_PROJECT_ID as string | undefined;
@@ -197,6 +197,40 @@ function notificationPermissions(recipientId: string, senderId: string) {
     Permission.update(Role.user(recipientId)),
     Permission.delete(Role.user(recipientId))
   ];
+}
+
+async function notifyFollowersAboutRecipe(apiKey: string, meal: MealRow, senderName: string) {
+  if (!notificationsTableId) return;
+  try {
+    const follows = await listAllRows<Row & { senderId: string; recipientId: string }>(apiKey, notificationsTableId, [
+      Query.equal('type', 'follow'), Query.equal('recipientId', meal.ownerId)
+    ]);
+    for (let start = 0; start < follows.length; start += 20) {
+      await Promise.all(follows.slice(start, start + 20).map(async (follow) => {
+        const recipientId = follow.senderId;
+        if (!recipientId || recipientId === meal.ownerId) return;
+        const rowId = await recipeNotificationId(meal.$id, recipientId);
+        try {
+          await createRow(apiKey, notificationsTableId!, rowId, {
+            recipientId,
+            type: 'new-recipe',
+            senderId: meal.ownerId,
+            senderName,
+            circleId: '',
+            circleName: '',
+            mealId: meal.$id,
+            read: false
+          }, notificationPermissions(recipientId, meal.ownerId));
+        } catch (error) {
+          if ((error as AppwriteError).status !== 409) {
+            console.error('Could not notify a follower about a new recipe.', error);
+          }
+        }
+      }));
+    }
+  } catch (error) {
+    console.error('Could not load followers for a new recipe notification.', error);
+  }
 }
 
 async function getCirclesForUser(apiKey: string, jwt: string, userId: string) {
@@ -649,11 +683,15 @@ async function handleOperation(
     };
     const rowId = ID.unique();
     try {
-      return await createRow(apiKey, mealsTableId, rowId, data, permissions);
+      const created = await createRow<MealRow>(apiKey, mealsTableId, rowId, data, permissions);
+      if (!sharing.isPrivate) await notifyFollowersAboutRecipe(apiKey, created, data.addedBy);
+      return created;
     } catch (error) {
       if (String((error as Error).message).toLowerCase().includes('dietarytags')) {
         const { dietaryTags: _tags, ...legacyData } = data;
-        return createRow(apiKey, mealsTableId, rowId, legacyData, permissions);
+        const created = await createRow<MealRow>(apiKey, mealsTableId, rowId, legacyData, permissions);
+        if (!sharing.isPrivate) await notifyFollowersAboutRecipe(apiKey, created, data.addedBy);
+        return created;
       }
       if (imageId) await deleteFile(apiKey, imageId).catch(() => undefined);
       throw error;
@@ -682,12 +720,18 @@ async function handleOperation(
     if (imageId) updateData.imageId = imageId;
     try {
       const updated = await updateRow(apiKey, mealsTableId, mealId, updateData, permissions);
+      if (before.isPrivate && !sharing.isPrivate) {
+        await notifyFollowersAboutRecipe(apiKey, updated as MealRow, String(updated.addedBy || existing.addedBy || user.name));
+      }
       if (imageId && existing.imageId) await deleteFile(apiKey, existing.imageId).catch(() => undefined);
       return updated;
     } catch (error) {
       if (String((error as Error).message).toLowerCase().includes('dietarytags') && 'dietaryTags' in updateData) {
         delete updateData.dietaryTags;
         const updated = await updateRow(apiKey, mealsTableId, mealId, updateData, permissions);
+        if (before.isPrivate && !sharing.isPrivate) {
+          await notifyFollowersAboutRecipe(apiKey, updated as MealRow, String(updated.addedBy || existing.addedBy || user.name));
+        }
         if (imageId && existing.imageId) await deleteFile(apiKey, existing.imageId).catch(() => undefined);
         return updated;
       }

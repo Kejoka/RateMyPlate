@@ -27,6 +27,12 @@ export async function followId(senderId: string, recipientId: string) {
   return 'f_' + Array.from(hash.slice(0, 16), (n) => n.toString(16).padStart(2, '0')).join('');
 }
 
+export async function recipeNotificationId(mealId: string, recipientId: string) {
+  const bytes = new TextEncoder().encode(JSON.stringify([mealId, recipientId]));
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return 'r_' + Array.from(hash.slice(0, 16), (n) => n.toString(16).padStart(2, '0')).join('');
+}
+
 export function followNotification(sender: ProfileRecord, recipientId: string) {
   return {
     type: 'follow' as const, senderId: sender.$id, senderName: sender.displayName || sender.username,

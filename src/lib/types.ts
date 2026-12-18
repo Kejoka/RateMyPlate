@@ -69,12 +69,13 @@ export type UserProfile = {
 export type AppNotification = {
   id: string;
   recipientId: string;
-  type: 'group-invite' | 'follow';
+  type: 'group-invite' | 'follow' | 'new-recipe';
   senderId: string;
   senderName: string;
   circleId: string;
   circleName: string;
   membershipId?: string;
+  mealId?: string;
   read: boolean;
   createdAt?: string;
 };
@@ -95,6 +96,7 @@ export type Meal = {
   ratings: Rating[];
   accent: string;
   ownerId?: string;
+  createdAt?: string;
   dietaryTags?: DietaryTag[];
 };
 
