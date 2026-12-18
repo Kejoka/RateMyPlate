@@ -16,6 +16,7 @@
     Leaf,
     LayoutDashboard,
     LogOut,
+    LockKeyhole,
     Menu,
     MoreHorizontal,
     Plus,
@@ -35,6 +36,7 @@
     appEnvironment,
     appwriteConfigured,
     circlesConfigured,
+    profilesConfigured,
     createAppwriteMeal,
     createAppwriteCircle,
     dataConfigured,
@@ -48,6 +50,8 @@
     listAppwriteNotifications,
     loginWithEmail,
     ensureAppwriteProfile,
+    getChangelogVersion,
+    setChangelogVersion,
     usernameFromIdentity,
     markAppwriteNotificationRead,
     logoutCurrentUser,
@@ -66,6 +70,7 @@
   } from "$lib/appwrite";
   import { compressImageToJpeg } from "$lib/image";
   import MealImage from "$lib/MealImage.svelte";
+  import Community from "$lib/Community.svelte";
   import {
     isRecipeImportLanguage,
     recipeImportMaxLength,
@@ -308,8 +313,10 @@
 
   let meals = $state<Meal[]>(appwriteConfigured ? [] : seedMeals);
   let circles = $state<Circle[]>(appwriteConfigured ? [] : demoCircles);
-  type View = "overview" | "meals" | "group" | "top" | "recipes";
+  type View = "overview" | "meals" | "group" | "top" | "recipes" | "community";
   let activeView = $state<View>("overview");
+  let profileId = $state<string | null>(null);
+  let pageWrap: HTMLDivElement;
   let selectedGroupId = $state<string | null>(null);
   const selectedGroup = $derived(circles.find((circle) => circle.id === selectedGroupId));
   let searchTerm = $state("");
@@ -382,6 +389,7 @@
   let showMobileSearch = $state(false);
   let searchInput = $state<HTMLInputElement>();
   let showToast = $state(false);
+  let showChangelog = $state(false);
   let toastMessage = $state("");
   let ratingDraft = $state(0);
   let reviewDraft = $state("");
@@ -431,6 +439,7 @@
   let circleInviteSearchId = 0;
   let userProfile = $state<UserProfile | null>(null);
   let notifications = $state<AppNotification[]>([]);
+  let notificationRequest = 0;
   let profileImageUrl = $state("");
   let profileImageObjectUrl = "";
   let profileImageLoadId = 0;
@@ -446,6 +455,7 @@
     { id: "meals" as const, key: "myMeals", icon: Utensils },
     { id: "top" as const, key: "topRated", icon: Trophy },
     { id: "recipes" as const, key: "allRecipes", icon: BookOpen },
+    { id: "community" as const, key: "community", icon: Users },
   ];
 
   const selectableFoodCategories = foodCategories.filter((category) => category !== "brunch");
@@ -487,10 +497,25 @@
       userProfile = null;
       console.error("Profile setup failed.", error);
     }
-    notifications = await listAppwriteNotifications(currentUser.$id).catch(
-      () => [],
-    );
+    if (userProfile) {
+      try {
+        const seenVersion = await getChangelogVersion(currentUser.$id);
+        showChangelog = seenVersion !== "0.2";
+      } catch {
+        showChangelog = true;
+      }
+    }
+    await refreshNotifications();
     authUsername = "";
+  }
+
+  async function refreshNotifications() {
+    const userId = currentUser?.$id;
+    if (!userId || document.hidden) return;
+    const request = ++notificationRequest;
+    const items = await listAppwriteNotifications(userId).catch(() => null);
+    if (items && request === notificationRequest && currentUser?.$id === userId)
+      notifications = items;
   }
 
   function canManageMeal(meal: Meal) {
@@ -806,6 +831,8 @@
 
   function setView(view: View, groupId: string | null = null) {
     activeView = view;
+    profileId = null;
+    showNotificationMenu = false;
     selectedGroupId = groupId;
     filterCircle = "all";
     filterYear = "all";
@@ -818,6 +845,28 @@
     selectedMeal = null;
     showMobileNav = false;
     showMobileSearch = false;
+    pageWrap?.scrollTo(0, 0);
+    window.scrollTo(0, 0);
+  }
+
+  function showProfile(id: string | null) {
+    if (!currentUser) return;
+    showCircleModal = false;
+    setView("community");
+    profileId = id;
+  }
+
+  function refreshProfileRecipes(ownerId: string, recipes: Meal[]) {
+    if (profileId !== ownerId || !currentUser || currentUser.$id === ownerId) return;
+    const fresh = recipes.filter((meal) => meal.ownerId === ownerId && meal.isPrivate === false);
+    const ids = new Set(fresh.map((meal) => meal.id));
+    meals = [
+      ...fresh.map((meal) => ({
+        ...meal,
+        ratings: mergeMealRatings(meal.id, meal.ratings, currentUser?.$id),
+      })),
+      ...meals.filter((meal) => meal.ownerId !== ownerId || (meal.isPrivate && !ids.has(meal.id))),
+    ];
   }
 
   function selectMeal(meal: Meal) {
@@ -1143,6 +1192,7 @@
   }
 
   onMount(async () => {
+    showChangelog = false;
     const storedLanguage = localStorage.getItem("table-talk-language");
     language =
       storedLanguage === "de" || storedLanguage === "en"
@@ -1178,6 +1228,7 @@
         ...(!appwriteConfigured ? demoCircles : []),
       ];
     if (!appwriteConfigured) {
+      showChangelog = localStorage.getItem("ratemyplate-changelog-version") !== "0.2";
       meals = [...storedLocalMeals, ...seedMeals].map((meal) =>
         storedLocalRatings[meal.id]
           ? {
@@ -1211,6 +1262,19 @@
       await loadUserMeals();
     }
   });
+
+  function dismissChangelog() {
+    const userId = currentUser?.$id;
+    if (userId && profilesConfigured) {
+      void setChangelogVersion(userId, "0.2").then((saved) => {
+        if (saved) showChangelog = false;
+        else toast(t("changelogSaveFailed"));
+      }).catch(() => toast(t("changelogSaveFailed")));
+      return;
+    }
+    localStorage.setItem("ratemyplate-changelog-version", "0.2");
+    showChangelog = false;
+  }
 
   async function handleProfileImage(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
@@ -2038,13 +2102,14 @@
   }
 
   async function markAllNotificationsRead() {
+    notificationRequest++;
     if (currentUser) {
       await Promise.all(
         notifications
           .filter((notification) => !notification.read)
           .map((notification) =>
             markAppwriteNotificationRead(
-              notification.id,
+              notification,
               currentUser!.$id,
             ).catch(() => null),
           ),
@@ -2063,6 +2128,7 @@
   }
 </script>
 
+<svelte:document onvisibilitychange={refreshNotifications} />
 <svelte:window
   onpointerdown={closeNotificationMenuOnOutsidePointer}
   onkeydown={handleGlobalKeydown}
@@ -2133,7 +2199,9 @@
         <p>{mealNote(meal.note)}</p>
         {@render mealTags(meal, "card", parseRecipe(meal.recipe)?.foodCategory)}
         <span class="archive-meta"
-          >{#if mealGroupLabels(meal).length}{mealGroupLabels(meal).join(", ")} <i>·</i>{/if}
+          >{#if meal.isPrivate && meal.ownerId === currentUser?.$id}<LockKeyhole size={11} /> {t("privateRecipe")} <i>·</i>{/if}
+          {#if activeView === "community" && !profileId}{t("sharedBy", { name: meal.addedBy })} <i>·</i>{/if}
+          {#if mealGroupLabels(meal).length}{mealGroupLabels(meal).join(", ")} <i>·</i>{/if}
           {t("ratingCount", {
             count: meal.ratings.length,
           })}</span
@@ -2293,19 +2361,15 @@
       </div>
 
       <div class="profile-card">
-        <label class="profile-avatar" aria-label={t("changeProfilePhoto")}>
+        <div class="profile-avatar" aria-hidden="true">
           {#if profileImageUrl}<img
               src={profileImageUrl}
               alt=""
             />{:else}{displayInitials}{/if}
-          <input
-            type="file"
-            accept="image/*"
-            onchange={handleProfileImage}
-            disabled={profileBusy}
-          />
-        </label>
-        <div class="profile-copy">
+        </div>
+        <button class="profile-link" disabled={!currentUser} aria-label={t("myProfile")}
+          onclick={() => currentUser && showProfile(currentUser.$id)}>
+          <span class="profile-copy">
           <strong>{displayName}</strong><span
             >@{userProfile?.username ??
               usernameFromIdentity(
@@ -2314,12 +2378,14 @@
                 currentUser?.$id ?? "user",
               )}</span
           >
-        </div>
+          </span>
+          {#if currentUser}<ChevronRight size={14} />{/if}
+        </button>
       </div>
 
       <div class="nav-label">{t("yourKitchen")}</div>
       <nav class="main-nav" aria-label={t("mainNavigation")}>
-        {#each navItems as item}
+        {#each navItems.filter((item) => currentUser || item.id !== "community") as item}
           {@const NavIcon = item.icon}
           <button
             class:active={activeView === item.id}
@@ -2413,6 +2479,7 @@
           <span>RateMyPlate</span><ChevronRight size={14} /><strong>{viewLabel}</strong>
         </div>
         <div class="topbar-actions">
+          {#if activeView !== "community"}
           <button
             class="mobile-search-trigger mobile-only"
             aria-label={t(showMobileSearch ? "closeSearch" : "openSearch")}
@@ -2431,27 +2498,53 @@
               bind:value={searchTerm}
             />
           </div>
+  {#if showChangelog}
+    <div class="modal-backdrop changelog-backdrop" role="presentation" transition:fade={{ duration: 170 }}>
+      <dialog open class="add-modal changelog-modal" aria-modal="true" aria-labelledby="changelog-title" transition:fly={{ y: 12, duration: 210 }}>
+        <div class="modal-header">
+          <div>
+            <div class="eyebrow"><Sparkles size={14} /> {t("changelogVersion", { version: "0.2" })}</div>
+            <h2 id="changelog-title">{t("changelogTitle")}</h2>
+            <p>{t("changelogIntro")}</p>
+          </div>
+          <button class="drawer-close light" aria-label={t("closeDialog")} onclick={dismissChangelog}><X size={17} /></button>
+        </div>
+        <ul class="changelog-list">
+          <li><Users size={18} /><span><strong>{t("changelogCommunityTitle")}</strong><span>{t("changelogCommunityCopy")}</span></span></li>
+          <li><BookOpen size={18} /><span><strong>{t("changelogProfilesTitle")}</strong><span>{t("changelogProfilesCopy")}</span></span></li>
+          <li><LockKeyhole size={18} /><span><strong>{t("changelogPrivacyTitle")}</strong><span>{t("changelogPrivacyCopy")}</span></span></li>
+        </ul>
+        <div class="modal-footer"><span></span><button class="primary-button" onclick={dismissChangelog}>{t("changelogDone")}</button></div>
+      </dialog>
+    </div>
+  {/if}
+          {/if}
           <div class="notification-wrap">
             <button
               class="icon-button notification-button"
               aria-label={t("notifications")}
               aria-expanded={showNotificationMenu}
-              onclick={() => (showNotificationMenu = !showNotificationMenu)}
+              onclick={() => {
+                showNotificationMenu = !showNotificationMenu;
+                if (showNotificationMenu) void refreshNotifications();
+              }}
               ><Heart size={18} />{#if unreadNotifications}<span
                   >{unreadNotifications > 9 ? "9+" : unreadNotifications}</span
                 >{/if}</button
             >
           </div>
-          <div class="top-avatar">
+          <button class="top-avatar" disabled={!currentUser} aria-label={t("myProfile")}
+            onclick={() => currentUser && showProfile(currentUser.$id)}>
             {#if profileImageUrl}<img
                 src={profileImageUrl}
                 alt=""
               />{:else}{displayInitials}{/if}
-          </div>
+          </button>
         </div>
       </header>
 
-      <div class="page-wrap">
+      <div class="page-wrap" bind:this={pageWrap}>
+        {#if activeView !== "community"}
         <section class="page-heading">
           <div>
             <div class="eyebrow">
@@ -2477,6 +2570,7 @@
             ><Plus size={18} strokeWidth={2.3} /> {t("logMeal")}</button
           >
         </section>
+        {/if}
 
         {#if hasImportDraft && !showAddModal}
           <div class="recipe-import-banner">
@@ -2491,7 +2585,29 @@
           </div>
         {/if}
 
-        {#if activeView === "overview"}
+        {#if activeView === "community" && currentUser}
+          <Community
+            viewerId={currentUser.$id}
+            {profileId}
+            ownProfile={userProfile}
+            photo={profileImageUrl}
+            {language}
+            {meals}
+            mealsLoading={dataBusy}
+            onprofile={showProfile}
+            onrecipes={refreshProfileRecipes}
+            onphoto={handleProfileImage}
+            photoBusy={profileBusy}
+          >
+            {#snippet recipeGrid(recipes: Meal[])}
+              <div class="archive-meals">
+                {#each recipes as meal (meal.id)}
+                  {@render archiveCard(meal)}
+                {/each}
+              </div>
+            {/snippet}
+          </Community>
+        {:else if activeView === "overview"}
           {#if dataBusy}<div class="data-loading">
               <div class="status-pulse"></div>
               {t("loadingMeals")}
@@ -2879,7 +2995,13 @@
           <div class="drawer-title-row">
             <div>
               <div class="eyebrow muted">
-                {t("sharedBy", { name: selectedMeal.addedBy })}
+                {#if currentUser && selectedMeal.ownerId}
+                  <button class="author-link" onclick={() => selectedMeal?.ownerId && showProfile(selectedMeal.ownerId)}>
+                    {t("sharedBy", { name: selectedMeal.addedBy })} <ArrowUpRight size={13} />
+                  </button>
+                {:else}
+                  {t("sharedBy", { name: selectedMeal.addedBy })}
+                {/if}
               </div>
               <h2>{selectedMeal.name}</h2>
             </div>
@@ -3218,14 +3340,14 @@
                       >{(member.displayName || member.username)
                         .slice(0, 1)
                         .toUpperCase()}</span
-                    ><span class="member-copy"
+                    ><button type="button" class="member-copy" onclick={() => showProfile(member.userId)}
                       ><strong>@{member.username}</strong><small
                         >{member.displayName
                           ? `${member.displayName}${member.isPending ? ` · ${t("invitePending")}` : ""}`
                           : member.isPending
                             ? t("invitePending")
                             : member.username}</small
-                      ></span
+                      ></button
                     >{#if member.isAdmin}<span class="admin-badge"
                         >{t("groupAdmin")}</span
                       >{:else if canManageCircle}<button
@@ -3784,8 +3906,9 @@
             class="notification-item"
             onclick={async () => {
               if (!notification.read && currentUser) {
+                notificationRequest++;
                 await markAppwriteNotificationRead(
-                  notification.id,
+                  notification,
                   currentUser.$id,
                 ).catch(() => null);
                 notifications = notifications.map((item) =>
@@ -3793,6 +3916,10 @@
                 );
               }
               showNotificationMenu = false;
+              if (notification.type === "follow") {
+                showProfile(notification.senderId);
+                return;
+              }
               await loadUserMeals();
               const circle = circles.find((group) => group.id === notification.circleId);
               if (circle) setView("group", circle.id);
@@ -3800,7 +3927,7 @@
           >
             <span class="notification-icon"><Users size={14} /></span><span
               ><strong
-                >{t("groupInviteNotification", {
+                >{t(notification.type === "follow" ? "followNotification" : "groupInviteNotification", {
                   sender: notification.senderName,
                   group: notification.circleName,
                 })}</strong
@@ -4087,6 +4214,42 @@
     gap: 2px;
     flex: 1;
     min-width: 0;
+  }
+  .profile-link {
+    display: flex;
+    align-items: center;
+    flex: 1;
+    gap: 5px;
+    min-width: 0;
+  }
+  .profile-link, .member-copy, .author-link, .top-avatar {
+    padding: 0;
+    border: 0;
+    text-align: left;
+    overflow: hidden;
+  }
+  .profile-link, .member-copy, .author-link {
+    color: inherit;
+    background: transparent;
+  }
+  .profile-copy strong, .profile-copy span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .author-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #378452;
+    text-transform: inherit;
+    letter-spacing: inherit;
+  }
+  .author-link:hover, .profile-link:hover strong, .member-copy:hover strong {
+    text-decoration: underline;
+  }
+  @media (prefers-color-scheme: dark) {
+    .author-link { color: #91dea8; }
   }
   .profile-copy strong {
     font-size: 12px;
@@ -5120,6 +5283,9 @@
     font-weight: 400;
   }
   .detail-drawer {
+    position: sticky;
+    top: 0;
+    max-height: 100dvh;
     width: 337px;
     flex: 0 0 337px;
     align-self: stretch;
@@ -5729,7 +5895,10 @@
       flex-basis: 218px;
     }
     .detail-drawer {
-      display: none;
+      position: fixed;
+      inset: 0 0 0 auto;
+      z-index: 25;
+      box-shadow: -10px 0 32px rgba(20, 42, 28, 0.14);
     }
     .hero-grid {
       grid-template-columns: 1fr;
@@ -6757,6 +6926,11 @@
   }
   .sidebar-bottom {
     flex: 0 0 auto;
+  }
+  @media (max-height: 720px) {
+    .sidebar { overflow-y: auto; }
+    .sidebar > * { flex-shrink: 0; }
+    .circle-list { overflow: visible; flex-basis: auto; }
   }
   :global(button:focus-visible),
   :global(input:focus-visible),
@@ -8337,5 +8511,141 @@
     .add-modal {
       animation-duration: 1ms !important;
     }
+  }
+  .changelog-backdrop {
+    z-index: 80;
+    padding: 20px;
+    align-items: center;
+    justify-content: center;
+    background: rgba(15, 27, 20, 0.62);
+    backdrop-filter: blur(7px);
+  }
+  .changelog-modal {
+    width: min(100%, 500px);
+    max-height: min(86vh, 640px);
+    padding: 30px 32px 26px;
+    border: 1px solid rgba(47, 64, 54, 0.08);
+    border-radius: 22px;
+    box-shadow: 0 28px 90px rgba(12, 24, 17, 0.3);
+  }
+  .changelog-modal .modal-header {
+    align-items: flex-start;
+    gap: 18px;
+  }
+  .changelog-modal .eyebrow {
+    display: inline-flex;
+    padding: 7px 10px;
+    border-radius: 999px;
+    background: #eaf5ec;
+    color: #38764d;
+    font-size: 10px;
+    letter-spacing: 0.04em;
+  }
+  .changelog-modal .modal-header h2 {
+    max-width: 380px;
+    margin-top: 16px;
+    color: #263b2e;
+    font-size: clamp(29px, 5vw, 36px);
+    line-height: 1.08;
+  }
+  .changelog-modal .modal-header p {
+    max-width: 370px;
+    margin-top: 10px;
+    color: #77877b;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  .changelog-list {
+    display: grid;
+    gap: 0;
+    padding: 0;
+    margin: 24px 0 0;
+    list-style: none;
+    border-top: 1px solid #e8ece6;
+  }
+  .changelog-list li {
+    display: grid;
+    grid-template-columns: 38px minmax(0, 1fr);
+    align-items: start;
+    gap: 13px;
+    padding: 17px 0;
+    border-bottom: 1px solid #e8ece6;
+    color: #398054;
+  }
+  .changelog-list li > :global(svg) {
+    box-sizing: content-box;
+    padding: 9px;
+    border-radius: 12px;
+    background: #eef6ef;
+  }
+  .changelog-list li > span,
+  .changelog-list li > span > span {
+    display: block;
+  }
+  .changelog-list li strong {
+    display: block;
+    margin: 1px 0 4px;
+    color: #34463a;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  .changelog-list li > span > span {
+    color: #78867b;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .changelog-modal .modal-footer {
+    justify-content: flex-end;
+    margin-top: 22px;
+  }
+  .changelog-modal .primary-button {
+    min-width: 130px;
+    min-height: 42px;
+    border-radius: 11px;
+    font-size: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    .changelog-modal {
+      border-color: #3a5143;
+      background: #1a2a21;
+      color: #edf4ee;
+    }
+    .changelog-modal .modal-header h2,
+    .changelog-list li strong {
+      color: #f0f5f1;
+    }
+    .changelog-modal .modal-header p,
+    .changelog-list li > span > span {
+      color: #bdcbbf;
+    }
+    .changelog-list {
+      border-color: #3b5143;
+    }
+    .changelog-list li {
+      border-color: #3b5143;
+      color: #91dea8;
+    }
+    .changelog-list li > :global(svg) {
+      background: #eaf5ec;
+      color: #287344;
+    }
+    .changelog-modal .drawer-close {
+      background: #304337;
+      color: #edf4ee;
+    }
+  }
+  @media (max-width: 680px) {
+    .changelog-backdrop {
+      align-items: center;
+      padding: max(14px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
+    }
+    .changelog-modal {
+      width: 100%;
+      max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+      padding: 24px 22px 20px;
+      border-radius: 20px;
+    }
+    .changelog-list { margin-top: 19px; }
+    .changelog-list li { padding: 13px 0; gap: 11px; }
   }
 </style>

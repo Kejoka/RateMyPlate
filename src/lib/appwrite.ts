@@ -1,6 +1,7 @@
 import * as Appwrite from 'appwrite';
 import type { Models } from 'appwrite';
 import { mealAccess, mealPermissions as sharingPermissions } from '$lib/meal-access';
+import { followId, followNotification, loadConnections, mapProfile, peopleQueries, type Connections } from '$lib/social';
 import type { AppNotification, Circle, CircleMember, Meal, Rating, UserProfile } from '$lib/types';
 import { mealSaveStreamType, type MealSaveEvent, type MealSavePhase } from '$lib/types';
 
@@ -136,11 +137,12 @@ type ProfileRow = Models.Row & {
   userId: string;
   username: string;
   displayName: string;
+  changelogVersion?: string;
 };
 
 type NotificationRow = Models.Row & {
   recipientId: string;
-  type: 'group-invite';
+  type: AppNotification['type'];
   senderId: string;
   senderName: string;
   circleId: string;
@@ -179,11 +181,6 @@ function profilePermissions(userId: string) {
     Appwrite.Permission.update(Appwrite.Role.user(userId)),
     Appwrite.Permission.delete(Appwrite.Role.user(userId))
   ];
-}
-
-function mapProfile(row: ProfileRow): UserProfile {
-  // Keep the explicit userId field for the current Profiles table schema.
-  return { id: row.$id, userId: row.$id, username: row.username, displayName: row.displayName };
 }
 
 export async function ensureAppwriteProfile(userId: string, displayName: string, requestedUsername?: string, email = '') {
@@ -241,6 +238,35 @@ export async function ensureAppwriteProfile(userId: string, displayName: string,
   }
 }
 
+export async function getChangelogVersion(userId: string): Promise<string | null> {
+  if (!profilesConfigured || !databaseId || !profilesTableId) return null;
+  if (usePrivateServerData) return privateData<string | null>('get-changelog-version');
+  try {
+    const row = await tablesDB.getRow<ProfileRow>({ databaseId, tableId: profilesTableId, rowId: userId });
+    return row.changelogVersion ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function setChangelogVersion(userId: string, version: string): Promise<boolean> {
+  if (!profilesConfigured || !databaseId || !profilesTableId) return false;
+  if (usePrivateServerData) {
+    await privateData<null>('set-changelog-version', { version });
+    return true;
+  }
+  try {
+    await tablesDB.updateRow<ProfileRow>({
+      databaseId, tableId: profilesTableId, rowId: userId,
+      data: { changelogVersion: version },
+      permissions: profilePermissions(userId)
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function findAppwriteProfile(username: string) {
   if (!profilesConfigured || !databaseId || !profilesTableId) return null;
   const normalized = normalizeUsername(username);
@@ -295,6 +321,69 @@ export async function searchAppwriteProfiles(username: string, limit = 8) {
   }
 }
 
+export async function discoverPeople(viewerId: string, search: string) {
+  if (usePrivateServerData) return privateData<UserProfile[]>('discover-people', { search });
+  if (!databaseId || !profilesTableId) throw new Error('Profiles are not configured.');
+  const { rows } = await tablesDB.listRows<ProfileRow>({
+    databaseId, tableId: profilesTableId, queries: peopleQueries(search, viewerId)
+  });
+  return rows.map(mapProfile);
+}
+
+export async function getProfile(targetId: string) {
+  if (usePrivateServerData) return privateData<UserProfile>('get-profile', { targetId });
+  if (!databaseId || !profilesTableId) throw new Error('Profiles are not configured.');
+  return mapProfile(await tablesDB.getRow<ProfileRow>({ databaseId, tableId: profilesTableId, rowId: targetId }));
+}
+
+export async function listConnections(viewerId: string) {
+  if (usePrivateServerData) return privateData<Connections>('list-connections');
+  if (!databaseId || !profilesTableId || !notificationsTableId) throw new Error('Profiles are not configured.');
+  return loadConnections(viewerId, async (queries) => {
+    const result: NotificationRow[] = [];
+    while (true) {
+      const { rows } = await tablesDB.listRows<NotificationRow>({
+        databaseId, tableId: notificationsTableId,
+        queries: [...queries, Query.limit(100), Query.offset(result.length)]
+      });
+      result.push(...rows);
+      if (rows.length < 100) return result;
+    }
+  }, async (queries) => (await tablesDB.listRows<ProfileRow>({ databaseId, tableId: profilesTableId, queries })).rows);
+}
+
+export async function setFollowing(targetId: string, following: boolean) {
+  if (usePrivateServerData) return privateData<{ following: boolean }>('set-follow', { targetId, following });
+  if (!databaseId || !notificationsTableId || !profilesTableId) throw new Error('Profiles are not configured.');
+  const { $id } = await account.get();
+  if ($id === targetId) throw new Error('Invalid follow request.');
+  const rowId = await followId($id, targetId);
+  const tableId = notificationsTableId;
+  if (following) {
+    const [sender] = await Promise.all([
+      tablesDB.getRow<ProfileRow>({ databaseId, tableId: profilesTableId, rowId: $id }),
+      getProfile(targetId)
+    ]);
+    try {
+      await tablesDB.createRow<NotificationRow>({
+        databaseId, tableId, rowId, data: followNotification(sender, targetId),
+        // The development SDK cannot grant another user access. Only follow
+        // events are discoverable within this isolated test project.
+        permissions: [Appwrite.Permission.read(Appwrite.Role.users()), Appwrite.Permission.delete(Appwrite.Role.user($id))]
+      });
+    } catch (error) {
+      if ((error as Appwrite.AppwriteException).code !== 409) throw error;
+    }
+  } else {
+    try {
+      await tablesDB.deleteRow({ databaseId, tableId, rowId });
+    } catch (error) {
+      if ((error as Appwrite.AppwriteException).code !== 404) throw error;
+    }
+  }
+  return { following };
+}
+
 function mapNotification(row: NotificationRow): AppNotification {
   return {
     id: row.$id,
@@ -321,13 +410,26 @@ export async function listAppwriteNotifications(userId: string) {
     tableId: notificationsTableId,
     queries: [Query.equal('recipientId', userId), Query.orderDesc('$createdAt'), Query.limit(50)]
   });
-  return response.rows.map(mapNotification);
+  return response.rows.map((row) => {
+    const item = mapNotification(row);
+    if (item.type === 'follow') item.read = localStorage.getItem(devReadKey(item)) === '1';
+    return item;
+  });
 }
 
-export async function markAppwriteNotificationRead(notificationId: string, userId: string) {
+function devReadKey(item: AppNotification) {
+  return `ratemyplate-read-${projectId}-${item.recipientId}-${item.id}-${item.createdAt}`;
+}
+
+export async function markAppwriteNotificationRead(notification: AppNotification, userId: string) {
+  const notificationId = notification.id;
   if (!notificationsConfigured || !databaseId || !notificationsTableId) return null;
   if (usePrivateServerData) {
     return privateData<NotificationRow | null>('mark-notification-read', { notificationId });
+  }
+  if (notification.type === 'follow') {
+    localStorage.setItem(devReadKey(notification), '1');
+    return null;
   }
   return tablesDB.updateRow<NotificationRow>({
     databaseId,
@@ -489,10 +591,10 @@ function mapMeal(row: MealRow): Meal {
   };
 }
 
-export async function listAppwriteMeals(ownerId: string, accessibleGroups: Circle[]) {
+export async function listAppwriteMeals(ownerId: string, accessibleGroups: Circle[], profileId?: string) {
   if (!dataConfigured || !databaseId || !mealsTableId) return [];
   if (usePrivateServerData) {
-    const rows = await privateData<(MealRow & { ratings?: RatingRow[] })[]>('list-meals', { includeRatings: true });
+    const rows = await privateData<(MealRow & { ratings?: RatingRow[] })[]>('list-meals', { includeRatings: true, profileId });
     return Promise.all(rows.map(async (row) => ({
       ...mapMeal(row),
       ratings: row.ratings ? row.ratings.map(mapRating) : await listAppwriteRatings(row.$id)
@@ -506,6 +608,7 @@ export async function listAppwriteMeals(ownerId: string, accessibleGroups: Circl
       tableId: mealsTableId,
       queries: [
         Query.orderDesc('date'),
+        ...(profileId ? [Query.equal('ownerId', profileId)] : []),
         Query.limit(100),
         ...(cursor ? [Query.cursorAfter(cursor)] : [])
       ]
@@ -515,10 +618,9 @@ export async function listAppwriteMeals(ownerId: string, accessibleGroups: Circl
     cursor = response.rows.at(-1)?.$id;
   }
   const allowedIds = new Set(accessibleGroups.map((circle) => circle.id));
-  const meals = rows.map(mapMeal).filter((meal) =>
-    meal.ownerId === ownerId || meal.isPrivate === false ||
-    meal.groupIds?.some((id) => allowedIds.has(id))
-  );
+  const meals = rows.map(mapMeal).filter((meal) => profileId
+    ? meal.ownerId === profileId && (meal.ownerId === ownerId || meal.isPrivate === false)
+    : meal.ownerId === ownerId || meal.isPrivate === false || meal.groupIds?.some((id) => allowedIds.has(id)));
   return Promise.all(
     meals.map(async (meal) => ({
       ...meal,

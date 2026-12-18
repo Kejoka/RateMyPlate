@@ -1,0 +1,166 @@
+import { strict as assert } from 'node:assert';
+import { resolve } from 'node:path';
+import { after, test } from 'node:test';
+import { createServer } from 'vite';
+import { TablesDB } from 'appwrite';
+
+const config = {
+  ENDPOINT: 'https://appwrite.test', PROJECT_ID: 'test', DATABASE_ID: 'db',
+  PROFILES_TABLE_ID: 'profiles', NOTIFICATIONS_TABLE_ID: 'notifications',
+  MEALS_TABLE_ID: 'meals', RATINGS_TABLE_ID: 'ratings', CIRCLES_TABLE_ID: 'circles'
+};
+const vite = await createServer({
+  configFile: false, envFile: false, optimizeDeps: { noDiscovery: true },
+  server: { middlewareMode: true, hmr: false, watch: null, ws: false },
+  resolve: { alias: { $lib: resolve('src/lib') } },
+  define: Object.fromEntries(Object.entries(config).map(([key, value]) =>
+    ['import.meta.env.VITE_APPWRITE_' + key, JSON.stringify(value)]))
+});
+after(() => vite.close());
+const { POST } = await vite.ssrLoadModule('/src/routes/api/private-data/+server.ts');
+
+async function request(user, operation, args = {}, status = 200) {
+  const request = new Request('https://example.test/api/private-data', {
+    method: 'POST', headers: { authorization: 'Bearer ' + user, 'content-type': 'application/json' },
+    body: JSON.stringify({ operation, args })
+  });
+  const response = await POST({ request, platform: { env: { APPWRITE_API_KEY: 'test' } } });
+  const data = await response.json();
+  assert.equal(response.status, status, data.error);
+  return data.result;
+}
+
+function matches(row, { method, attribute, values }) {
+  if (method === 'equal') return values.includes(row[attribute]);
+  if (method === 'notEqual') return !values.includes(row[attribute]);
+  if (method === 'or') return values.some((query) => matches(row, query));
+  if (method === 'startsWith') return row[attribute].toLowerCase().startsWith(values[0].toLowerCase());
+  return true;
+}
+
+function mockAppwrite(t) {
+  const tables = {
+    profiles: ['alice', 'bob', 'chris'].map(($id) => ({
+      $id, username: $id, displayName: $id === 'bob' ? 'Robert' : $id, email: 'private@example.test'
+    })),
+    circles: [{ $id: 'club', ownerId: 'alice' }],
+    notifications: [],
+    meals: [
+      { $id: 'public', ownerId: 'bob', $permissions: ['read("users")'] },
+      { $id: 'group', ownerId: 'bob', $permissions: ['read("team:club")'] },
+      { $id: 'private', ownerId: 'bob', $permissions: ['read("user:bob")'] },
+      { $id: 'legacy', ownerId: 'bob' },
+      { $id: 'unrelated', ownerId: 'alice', $permissions: ['read("users")'] }
+    ],
+    ratings: [{ $id: 'review', mealId: 'group' }]
+  };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const { pathname, searchParams, origin } = new URL(url);
+    assert.equal(origin, config.ENDPOINT);
+    const viewer = options.headers.get('X-Appwrite-JWT');
+    if (pathname === '/account') return Response.json({ $id: viewer });
+    if (pathname === '/teams') return Response.json({ teams: [] });
+    const [, table, id] = pathname.match(/^\/tablesdb\/db\/tables\/(\w+)\/rows(?:\/([\w-]+))?$/);
+    if (table === 'meals' && !id) assert.ok(viewer);
+    const rows = tables[table];
+    const body = options.body && JSON.parse(options.body);
+    const row = rows.find((item) => item.$id === (id || body?.rowId));
+    if (id && !row) return Response.json({}, { status: 404 });
+    if (options.method === 'POST') {
+      if (row) return Response.json({}, { status: 409 });
+      const created = { $id: body.rowId, ...body.data, $permissions: body.permissions };
+      rows.push(created);
+      return Response.json(created);
+    }
+    if (options.method === 'DELETE') {
+      rows.splice(rows.indexOf(row), 1);
+      return new Response(null, { status: 204 });
+    }
+    if (options.method === 'PATCH') {
+      Object.assign(row, body.data);
+      if (body.permissions) row.$permissions = body.permissions;
+    }
+    if (id) return Response.json(row);
+    const queries = [...searchParams.values()].map((value) => JSON.parse(value));
+    const offset = queries.find((q) => q.method === 'offset')?.values[0] ?? 0;
+    const limit = queries.find((q) => q.method === 'limit')?.values[0] ?? 25;
+    const filtered = rows.filter((item) => queries.every((query) => matches(item, query)));
+    return Response.json({ rows: filtered.slice(offset, offset + limit) });
+  });
+  return tables;
+}
+
+test('discovery and profiles expose only public identity fields', async (t) => {
+  mockAppwrite(t);
+  const bob = { id: 'bob', userId: 'bob', username: 'bob', displayName: 'Robert' };
+  for (const search of ['@BO', 'Rob']) {
+    assert.deepEqual(await request('alice', 'discover-people', { search }), [bob]);
+  }
+  assert.deepEqual(await request('alice', 'discover-people', { search: '@alice' }), []);
+  assert.deepEqual(await request('alice', 'get-profile', { targetId: 'bob' }), bob);
+  await request('alice', 'get-profile', { targetId: '..' }, 400);
+});
+
+test('follows are directional, private to the participants and independent of read state', async (t) => {
+  const { notifications } = mockAppwrite(t);
+  const follow = { targetId: 'bob', following: true, senderId: 'chris' };
+  await request('alice', 'set-follow', { ...follow, targetId: 'alice' }, 400);
+  await request('alice', 'set-follow', { ...follow, targetId: 'unknown' }, 404);
+  await request('alice', 'set-follow', follow);
+  await request('alice', 'set-follow', follow);
+  assert.equal(notifications.length, 1);
+  const [notice] = await request('bob', 'list-notifications');
+  assert.equal(notice.type, 'follow');
+  assert.equal(notice.senderId, 'alice');
+  const read = { notificationId: notice.$id };
+  await request('chris', 'mark-notification-read', read, 403);
+  await request('bob', 'mark-notification-read', read);
+  assert.equal(notifications[0].read, true);
+  assert.deepEqual(notifications[0].$permissions, ['read("user:alice")', 'read("user:bob")']);
+  assert.deepEqual(await request('chris', 'list-connections', { userId: 'bob' }), { followers: [], following: [] });
+  assert.equal((await request('bob', 'list-connections')).followers[0].id, 'alice');
+  assert.equal((await request('alice', 'list-connections')).following[0].id, 'bob');
+  await request('bob', 'set-follow', { targetId: 'alice', following: true });
+  for (let i = 0; i < 2; i++) await request('alice', 'set-follow', { ...follow, following: false });
+  assert.deepEqual((await request('bob', 'list-connections')).followers, []);
+  assert.equal((await request('alice', 'list-connections')).followers[0].id, 'bob');
+});
+
+test('a follow and group access never expose private recipes on another profile', async (t) => {
+  mockAppwrite(t);
+  await request('alice', 'set-follow', { targetId: 'bob', following: true });
+  const ids = async (viewer, profileId) => (await request(viewer, 'list-meals', {
+    profileId, includeRatings: true
+  })).map((meal) => meal.$id);
+  assert.deepEqual(await ids('alice'), ['public', 'group', 'unrelated']);
+  assert.deepEqual(await ids('alice', 'bob'), ['public']);
+  assert.deepEqual(await ids('chris', 'bob'), ['public']);
+  assert.deepEqual(await ids('bob', 'bob'), ['public', 'group', 'private', 'legacy']);
+  await request('chris', 'list-ratings', { mealId: 'group' }, 403);
+});
+
+test('followers include older connections outside the notification preview', async (t) => {
+  const { profiles, notifications } = mockAppwrite(t);
+  for (let i = 0; i < 105; i++) {
+    const id = 'follower' + i;
+    profiles.push({ $id: id, username: id, displayName: id });
+    notifications.push({ $id: id, senderId: id, recipientId: 'alice', type: 'follow' });
+  }
+  assert.equal((await request('alice', 'list-notifications')).length, 50);
+  assert.equal((await request('alice', 'list-connections')).followers.length, 105);
+});
+
+test('the development SDK also excludes private group recipes before loading ratings', async (t) => {
+  const { meals } = mockAppwrite(t);
+  const client = await vite.ssrLoadModule('/src/lib/appwrite.ts');
+  const ratings = [];
+  t.mock.method(TablesDB.prototype, 'listRows', async ({ tableId, queries }) => {
+    if (tableId === 'meals') return { rows: meals };
+    assert.equal(tableId, 'ratings');
+    ratings.push(JSON.parse(queries[0]).values[0]);
+    return { rows: [] };
+  });
+  const result = await client.listAppwriteMeals('alice', [{ id: 'club' }], 'bob');
+  assert.deepEqual(result.map((meal) => meal.id), ['public']);
+  assert.deepEqual(ratings, ['public']);
+});

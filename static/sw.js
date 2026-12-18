@@ -1,5 +1,16 @@
-const CACHE = 'ratemyplate-shell-v6';
-const SHELL = ['/manifest.webmanifest', '/favicon.svg', '/app-icon.svg', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/apple-touch-icon.png'];
+const CACHE = 'ratemyplate-shell-v7';
+const SHELL = [
+  '/manifest.webmanifest',
+  '/favicon.svg',
+  '/app-icon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon-maskable-512.png',
+  '/apple-touch-icon-120.png',
+  '/apple-touch-icon-152.png',
+  '/apple-touch-icon-167.png',
+  '/apple-touch-icon.png'
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL.map((path) => new Request(path, { cache: 'reload' })))));

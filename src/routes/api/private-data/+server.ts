@@ -2,6 +2,7 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 import { ID, Permission, Query, Role } from 'appwrite';
 import { mealSaveStreamType, type MealSaveEvent } from '$lib/types';
 import { mealAccess, mealPermissions } from '$lib/meal-access';
+import { followId, followNotification, followPermissions, loadConnections, mapProfile, peopleQueries } from '$lib/social';
 
 const endpoint = import.meta.env.VITE_APPWRITE_ENDPOINT as string | undefined;
 const projectId = import.meta.env.VITE_APPWRITE_PROJECT_ID as string | undefined;
@@ -25,7 +26,7 @@ type User = { $id: string; name: string; email?: string };
 type CircleRow = Row & { name: string; ownerId: string; memberIds?: string[]; color?: string };
 type MealRow = Row & { ownerId: string; circle: string; imageId?: string; name: string };
 type MealRatingRow = Row & { mealId: string };
-type ProfileRow = Row & { username: string; displayName: string; userId: string };
+type ProfileRow = Row & { username: string; displayName: string; userId: string; changelogVersion?: string };
 type StoredFile = { $id: string; $permissions?: string[]; mimeType?: string };
 type Membership = {
   $id: string;
@@ -238,18 +239,21 @@ async function canAccessMeal(apiKey: string, jwt: string, userId: string, meal: 
   return mealIsVisible(meal, userId, await getCirclesForUser(apiKey, jwt, userId));
 }
 
-async function listVisibleMeals(apiKey: string, jwt: string, userId: string) {
+async function listVisibleMeals(apiKey: string, jwt: string, userId: string, profileId?: string) {
   if (!mealsTableId) return [];
-  const circles = await getCirclesForUser(apiKey, jwt, userId);
+  const circles = profileId ? [] : await getCirclesForUser(apiKey, jwt, userId);
   const meals: MealRow[] = [];
   let cursor: string | undefined;
   while (true) {
     const queries = [Query.orderDesc('date'), Query.limit(100)];
+    if (profileId) queries.push(Query.equal('ownerId', profileId));
     if (cursor) queries.push(Query.cursorAfter(cursor));
     const { rows } = await appwriteRequest<{ rows: MealRow[] }>(
       withQueries(tablePath(mealsTableId), queries), { jwt }
     );
-    meals.push(...rows.filter((meal) => mealIsVisible(meal, userId, circles)));
+    // A group grant is valid in the group, never on another person's profile.
+    meals.push(...rows.filter((meal) =>
+      (!profileId || meal.ownerId === profileId) && mealIsVisible(meal, userId, circles)));
     if (rows.length < 100) return meals;
     cursor = rows.at(-1)?.$id;
   }
@@ -365,6 +369,22 @@ async function handleOperation(
     return createRow<ProfileRow>(apiKey, profilesTableId, userId, { userId, username, displayName }, profilePermissions(userId));
   }
 
+  if (operation === 'get-changelog-version') {
+    if (!profilesTableId) throw Object.assign(new Error('Profiles are not configured.'), { status: 503 });
+    const profile = await getRowOrNull<ProfileRow>(apiKey, profilesTableId, userId);
+    return profile?.changelogVersion ?? null;
+  }
+
+  if (operation === 'set-changelog-version') {
+    if (!profilesTableId) throw Object.assign(new Error('Profiles are not configured.'), { status: 503 });
+    const version = String(args.version || '');
+    if (!/^\d+\.\d+$/.test(version)) throw Object.assign(new Error('Invalid changelog version.'), { status: 400 });
+    const profile = await getRowOrNull<ProfileRow>(apiKey, profilesTableId, userId);
+    if (!profile) throw Object.assign(new Error('Profile not found.'), { status: 404 });
+    await updateRow(apiKey, profilesTableId, userId, { changelogVersion: version });
+    return null;
+  }
+
   if (operation === 'find-profile' || operation === 'search-profiles') {
     if (!profilesTableId) return operation === 'find-profile' ? null : [];
     const normalized = normalizeUsername(String(args.username || ''));
@@ -384,12 +404,62 @@ async function handleOperation(
     }
   }
 
+  if (operation === 'discover-people' || operation === 'get-profile' ||
+      operation === 'list-connections' || operation === 'set-follow') {
+    if (!profilesTableId || !notificationsTableId) {
+      throw Object.assign(new Error('Social profiles are not configured.'), { status: 503 });
+    }
+    if (operation === 'discover-people') {
+      const { rows } = await listRows<ProfileRow>(apiKey, profilesTableId, peopleQueries(String(args.search || ''), userId));
+      return rows.map(mapProfile);
+    }
+    if (operation === 'list-connections') {
+      return loadConnections(userId,
+        (queries) => listAllRows<Row & { senderId: string; recipientId: string }>(apiKey, notificationsTableId, queries),
+        async (queries) => (await listRows<ProfileRow>(apiKey, profilesTableId, queries)).rows);
+    }
+    const targetId = String(args.targetId || '');
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,35}$/.test(targetId)) {
+      throw Object.assign(new Error('Invalid profile ID.'), { status: 400 });
+    }
+    if (operation === 'get-profile') return mapProfile(await getRow<ProfileRow>(apiKey, profilesTableId, targetId));
+    if (targetId === userId || typeof args.following !== 'boolean') {
+      throw Object.assign(new Error('Invalid follow request.'), { status: 400 });
+    }
+    const rowId = await followId(userId, targetId);
+    if (args.following) {
+      const [sender] = await Promise.all([
+        getRow<ProfileRow>(apiKey, profilesTableId, userId),
+        getRow<ProfileRow>(apiKey, profilesTableId, targetId)
+      ]);
+      try {
+        await createRow(apiKey, notificationsTableId, rowId, followNotification(sender, targetId),
+          followPermissions(userId, targetId));
+      } catch (error) {
+        if ((error as AppwriteError).status !== 409) throw error;
+      }
+    } else {
+      try {
+        await deleteRow(apiKey, notificationsTableId, rowId);
+      } catch (error) {
+        if ((error as AppwriteError).status !== 404) throw error;
+      }
+    }
+    return { following: args.following };
+  }
+
   if (operation === 'list-notifications') {
     if (!notificationsTableId) return [];
-    const result = await listAllRows<Row>(apiKey, notificationsTableId, [Query.equal('recipientId', userId), Query.orderDesc('$createdAt')]);
-    await Promise.all(result.map((row) => updateRow(apiKey, notificationsTableId!, row.$id, undefined,
-      notificationPermissions(userId, String(row.senderId || userId)))));
-    return result.slice(0, 50);
+    const { rows } = await listRows<Row>(apiKey, notificationsTableId, [
+      Query.equal('recipientId', userId), Query.orderDesc('$createdAt'), Query.limit(50)
+    ]);
+    await Promise.all(rows.filter((row) => row.type === 'group-invite').map(async (row) => {
+      const permissions = notificationPermissions(userId, String(row.senderId || userId));
+      if (row.$permissions?.length === permissions.length &&
+          permissions.every((permission) => row.$permissions?.includes(permission))) return;
+      await updateRow(apiKey, notificationsTableId, row.$id, undefined, permissions);
+    }));
+    return rows;
   }
 
   if (operation === 'mark-notification-read') {
@@ -397,7 +467,8 @@ async function handleOperation(
     const notificationId = String(args.notificationId || '');
     const notification = await getRow<Row>(apiKey, notificationsTableId, notificationId);
     if (notification.recipientId !== userId) throw Object.assign(new Error('You cannot change this notification.'), { status: 403 });
-    return updateRow(apiKey, notificationsTableId, notificationId, { read: true }, notificationPermissions(userId, String(notification.senderId)));
+    return updateRow(apiKey, notificationsTableId, notificationId, { read: true },
+      notification.type === 'follow' ? undefined : notificationPermissions(userId, String(notification.senderId)));
   }
 
   if (operation === 'list-circles') {
@@ -522,7 +593,7 @@ async function handleOperation(
 
   if (operation === 'list-meals') {
     if (!mealsTableId) return [];
-    const meals = await listVisibleMeals(apiKey, jwt, userId);
+    const meals = await listVisibleMeals(apiKey, jwt, userId, String(args.profileId || '') || undefined);
     if (!args.includeRatings || !ratingsTableId) return meals;
 
     // Load ratings for the already-authorized dishes in batches to keep query URLs short.

@@ -63,12 +63,13 @@ export type UserProfile = {
   userId: string;
   username: string;
   displayName: string;
+  changelogVersion?: string;
 };
 
 export type AppNotification = {
   id: string;
   recipientId: string;
-  type: 'group-invite';
+  type: 'group-invite' | 'follow';
   senderId: string;
   senderName: string;
   circleId: string;

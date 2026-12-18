@@ -1,6 +1,6 @@
 # RateMyPlate
 
-RateMyPlate is a Svelte 5 progressive web app for logging meals and sharing group ratings. It uses Appwrite Auth for real accounts, TablesDB for meals and ratings, and Storage for meal photos.
+RateMyPlate is a Svelte 5 progressive web app for logging meals, sharing group ratings, and following recipe authors. It uses Appwrite Auth for real accounts, TablesDB for recipes and social data, and Storage for meal photos.
 
 ## Run locally
 
@@ -17,7 +17,7 @@ Open `http://127.0.0.1:5173`. Vite automatically loads `.env.development.local`,
 cp .env.development.example .env.development.local
 ```
 
-Run `npm run check` for Svelte’s type and accessibility checks. Run `npm run build` to create a Cloudflare-compatible production build.
+Run `npm run check` for Svelte’s type and accessibility checks. Run `node --test tests/social.test.mjs` to exercise the authenticated social API with mock Appwrite data. Run `npm run build` to create a Cloudflare-compatible production build.
 
 ## Appwrite spaces
 
@@ -28,6 +28,8 @@ Run `npm run check` for Svelte’s type and accessibility checks. Run `npm run b
 - Meals table: `6b0701120030ec9b4de0`
 - Ratings table: `6b07032300033fdbec08`
 - Circles table: `6b071910001827327fb4`
+- Profiles table: `6b082ec500056d81bd12`
+- Notifications table: `6b2599df0010492f9643`
 - Photo bucket: `6b0703d00029ea7877a3`
 - Web platform: `127.0.0.1`
 
@@ -146,16 +148,22 @@ The optional `dietaryTags` string-array column is configured in both Meals table
 
 ### `Profiles` and `Notifications`
 
-Group username lookup and invite notifications require the tables named by `VITE_APPWRITE_PROFILES_TABLE_ID` and `VITE_APPWRITE_NOTIFICATIONS_TABLE_ID`.
+Group invites and Community use the tables named by `VITE_APPWRITE_PROFILES_TABLE_ID` and `VITE_APPWRITE_NOTIFICATIONS_TABLE_ID`. They share the existing schema.
 
-`Profiles` needs `userId` (string), `username` (string), and `displayName` (string). The app uses each account's Appwrite user ID as both the row ID and `userId`. Add a unique index on `username` for exact lookup and prefix suggestions. Enable Row Security, allow authenticated users to create rows, and let the app set row permissions so signed-in users can discover usernames while only profile owners can edit or delete their row.
+`Profiles` needs `userId` (string), `username` (string), `displayName` (string), and optional `changelogVersion` (string). The app uses each account's Appwrite user ID as both the row ID and `userId`. Add a unique index on `username` for exact lookup and prefix suggestions. The production Worker returns only the account ID, username and display name for discovery. Account preferences and profile photos stay private.
 
-`Notifications` needs `recipientId` (string), `type` (string), `senderId` (string), `senderName` (string), `circleId` (string), `circleName` (string), `membershipId` (optional string), and `read` (boolean). Add an index for `recipientId` and `$createdAt` (descending). Enable Row Security and allow authenticated users to create rows; the app restricts each notification row to its recipient.
+`Notifications` needs `recipientId` (string), `type` (string), `senderId` (string), `senderName` (string), `circleId` (string), `circleName` (string), `membershipId` (optional string), and `read` (boolean). Add an index for `recipientId` and `$createdAt` (descending).
+
+Each active follow is one persistent `follow` notification with empty group fields and a deterministic row ID derived from the sender and recipient IDs. Marking it read leaves the relationship in place. Unfollowing removes the row. Exclude these rows from any notification cleanup. Follower and following lists are scoped to the signed-in user and include connections beyond the latest 50 notifications.
+
+Enable Row Security on both tables. In production, leave table-level permissions empty. Only the Worker writes follows, and both participants can read the row. The separate development project uses the browser SDK directly. Allow authenticated creates there. The development SDK cannot grant permissions to another user, so development follow events are readable by signed-in development accounts, deletable by the sender, and marked read locally. Keep test accounts separate from production.
 
 Email/password Auth is enabled in both projects. The app opens on a real sign-in/create-account screen when the Appwrite variables are configured.
 
 ## Product surface
 
+- Open **Community** to search by name or @username, follow people and browse recent public recipes from the people you follow. Open profiles from a recipe author, group member or follow notification. Select your own name or top avatar to see your recipes and connection lists.
+- Other people's profiles show only recipes with the signed-in users read grant. Private recipes remain in the owner's archive and any explicitly selected groups, even when the viewer follows the author.
 - Log a dish with its date, photo, optional structured recipe, group and note. Recipe data is stored in the existing `recipe` string as versioned JSON; older plain-text recipe links remain readable. Give the Appwrite string column enough capacity for a full recipe.
 - Build recipes with servings, custom ingredient categories, measured ingredients and ordered steps. Link ingredients into steps so the detail view can scale both the ingredient list and linked amounts for a chosen number of servings, with metric or imperial units.
 - Add dietary tags such as vegetarian, vegan, gluten-free, dairy-free, pescatarian, halal, kosher, keto and low-carb. Tags are user-entered labels, not allergen guarantees.
