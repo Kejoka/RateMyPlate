@@ -47,7 +47,7 @@ function mockAppwrite(t) {
     notifications: [],
     meals: [
       { $id: 'public', ownerId: 'bob', $permissions: ['read("users")'] },
-      { $id: 'group', ownerId: 'bob', $permissions: ['read("team:club")'] },
+      { $id: 'group', ownerId: 'bob', circle: 'Club', $permissions: ['read("team:club")'] },
       { $id: 'private', ownerId: 'bob', $permissions: ['read("user:bob")'] },
       { $id: 'legacy', ownerId: 'bob' },
       { $id: 'unrelated', ownerId: 'alice', $permissions: ['read("users")'] }
@@ -61,7 +61,10 @@ function mockAppwrite(t) {
     if (pathname === '/account') return Response.json({ $id: viewer });
     if (pathname === '/teams') return Response.json({ teams: [] });
     const [, table, id] = pathname.match(/^\/tablesdb\/db\/tables\/(\w+)\/rows(?:\/([\w-]+))?$/);
-    if (table === 'meals' && !id) assert.ok(viewer);
+    if (table === 'meals' && !id && !viewer) {
+      assert.ok(new Headers(options.headers).get('X-Appwrite-Key'));
+      assert.ok([...searchParams.values()].some((value) => JSON.parse(value).attribute === 'ownerId'));
+    }
     const rows = tables[table];
     const body = options.body && JSON.parse(options.body);
     const row = rows.find((item) => item.$id === (id || body?.rowId));
@@ -84,7 +87,10 @@ function mockAppwrite(t) {
     const queries = [...searchParams.values()].map((value) => JSON.parse(value));
     const offset = queries.find((q) => q.method === 'offset')?.values[0] ?? 0;
     const limit = queries.find((q) => q.method === 'limit')?.values[0] ?? 25;
-    const filtered = rows.filter((item) => queries.every((query) => matches(item, query)));
+    const filtered = rows.filter((item) => {
+      if (table === 'meals' && viewer === 'chris' && item.$id === 'group') return false;
+      return queries.every((query) => matches(item, query));
+    });
     return Response.json({ rows: filtered.slice(offset, offset + limit) });
   });
   return tables;
@@ -126,6 +132,29 @@ test('follows are directional, private to the participants and independent of re
   assert.equal((await request('alice', 'list-connections')).followers[0].id, 'bob');
 });
 
+test('public recipes stay on profiles across group assignments', async (t) => {
+  const { meals } = mockAppwrite(t);
+  const recipe = meals.find((meal) => meal.$id === 'public');
+  for (const grant of ['read("users")', 'read("any")']) {
+    recipe.$permissions = ['read("team:club")', grant];
+    for (const viewer of ['alice', 'chris']) {
+      const rows = await request(viewer, 'list-meals', { profileId: 'bob', includeRatings: true });
+      assert.deepEqual(rows.map((row) => row.$id), ['public']);
+    }
+  }
+});
+
+test('a shared group recipe appears on its author’s profile even for nonmembers', async (t) => {
+  const { meals } = mockAppwrite(t);
+  meals.find((meal) => meal.$id === 'group').circle = '';
+  const ids = async (viewer) => (await request(viewer, 'list-meals', {
+    profileId: 'bob', includeRatings: true
+  })).map((meal) => meal.$id);
+  assert.deepEqual(await ids('alice'), ['public', 'group']);
+  assert.deepEqual(await ids('chris'), ['public', 'group']);
+  assert.deepEqual((await request('chris', 'list-ratings', { mealId: 'group' })).map((r) => r.$id), ['review']);
+});
+
 test('a follow and group access never expose private recipes on another profile', async (t) => {
   mockAppwrite(t);
   await request('alice', 'set-follow', { targetId: 'bob', following: true });
@@ -163,4 +192,7 @@ test('the development SDK also excludes private group recipes before loading rat
   const result = await client.listAppwriteMeals('alice', [{ id: 'club' }], 'bob');
   assert.deepEqual(result.map((meal) => meal.id), ['public']);
   assert.deepEqual(ratings, ['public']);
+  meals.find((meal) => meal.$id === 'group').circle = '';
+  const shared = await client.listAppwriteMeals('chris', [], 'bob');
+  assert.deepEqual(shared.map((meal) => meal.id), ['public', 'group']);
 });

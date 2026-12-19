@@ -639,7 +639,7 @@ function mapMeal(row: MealRow): Meal {
     recipe: row.recipe || '',
     note: row.note || '',
     circle: row.circle,
-    ...mealAccess(row.$permissions),
+    ...mealAccess(row.$permissions, row.circle),
     addedBy: row.addedBy,
     ratings: [],
     accent: '#287344',
@@ -773,7 +773,7 @@ export async function updateAppwriteMeal(
   const existing = await tablesDB.getRow<MealRow>({ databaseId, tableId: mealsTableId, rowId: mealId });
   if (existing.ownerId !== ownerId) throw new Error('You can only edit your own meals.');
   const { groupIds, isPrivate, ...mealData } = data;
-  const previous = mealAccess(existing.$permissions);
+  const previous = mealAccess(existing.$permissions, existing.circle);
   const permissions = sharingPermissions(ownerId, groupIds ?? previous.groupIds, isPrivate ?? previous.isPrivate);
   if (!imageFile && bucketId && existing.imageId && (groupIds !== undefined || isPrivate !== undefined)) {
     await storage.updateFile({ bucketId, fileId: existing.imageId, permissions });
@@ -793,7 +793,7 @@ export async function updateAppwriteMeal(
       data: updateData,
       permissions
     });
-    if (before.isPrivate && isPrivate === false) await notifyAppwriteFollowersOfRecipe(updated, ownerId);
+    if (previous.isPrivate && isPrivate === false) await notifyAppwriteFollowersOfRecipe(updated, ownerId);
     if (imageId && existing.imageId && existing.imageId !== imageId) {
       await removeStoredImage(existing.imageId);
     }
@@ -809,7 +809,7 @@ export async function updateAppwriteMeal(
           data: legacyData,
           permissions
         });
-        if (before.isPrivate && isPrivate === false) await notifyAppwriteFollowersOfRecipe(updated, ownerId);
+        if (previous.isPrivate && isPrivate === false) await notifyAppwriteFollowersOfRecipe(updated, ownerId);
         if (imageId && existing.imageId && existing.imageId !== imageId) {
           await removeStoredImage(existing.imageId);
         }
