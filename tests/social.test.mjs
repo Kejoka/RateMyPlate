@@ -5,7 +5,7 @@ import { createServer } from 'vite';
 import { TablesDB } from 'appwrite';
 
 const config = {
-  ENDPOINT: 'https://appwrite.test', PROJECT_ID: 'test', DATABASE_ID: 'db',
+  ENDPOINT: 'https://appwrite.test', PROJECT_ID: 'test', DATABASE_ID: 'db', STORAGE_BUCKET_ID: 'images',
   PROFILES_TABLE_ID: 'profiles', NOTIFICATIONS_TABLE_ID: 'notifications',
   MEALS_TABLE_ID: 'meals', RATINGS_TABLE_ID: 'ratings', CIRCLES_TABLE_ID: 'circles'
 };
@@ -17,7 +17,7 @@ const vite = await createServer({
     ['import.meta.env.VITE_APPWRITE_' + key, JSON.stringify(value)]))
 });
 after(() => vite.close());
-const { POST } = await vite.ssrLoadModule('/src/routes/api/private-data/+server.ts');
+const { GET, POST } = await vite.ssrLoadModule('/src/routes/api/private-data/+server.ts');
 
 async function request(user, operation, args = {}, status = 200) {
   const request = new Request('https://example.test/api/private-data', {
@@ -57,9 +57,13 @@ function mockAppwrite(t) {
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const { pathname, searchParams, origin } = new URL(url);
     assert.equal(origin, config.ENDPOINT);
-    const viewer = options.headers.get('X-Appwrite-JWT');
+    const viewer = new Headers(options.headers).get('X-Appwrite-JWT');
     if (pathname === '/account') return Response.json({ $id: viewer });
     if (pathname === '/teams') return Response.json({ teams: [] });
+    if (pathname === '/storage/buckets/images/files/photo') return Response.json({ $id: 'photo' });
+    if (pathname === '/storage/buckets/images/files/photo/view') {
+      return new Response('photo', { headers: { 'content-type': 'image/jpeg' } });
+    }
     const [, table, id] = pathname.match(/^\/tablesdb\/db\/tables\/(\w+)\/rows(?:\/([\w-]+))?$/);
     if (table === 'meals' && !id && !viewer) {
       assert.ok(new Headers(options.headers).get('X-Appwrite-Key'));
@@ -80,7 +84,7 @@ function mockAppwrite(t) {
       return new Response(null, { status: 204 });
     }
     if (options.method === 'PATCH') {
-      Object.assign(row, body.data);
+      Object.assign(row, body.data, { $updatedAt: '2026-12-13T10:00:00Z' });
       if (body.permissions) row.$permissions = body.permissions;
     }
     if (id) return Response.json(row);
@@ -155,6 +159,33 @@ test('a shared group recipe appears on its author’s profile even for nonmember
   assert.deepEqual((await request('chris', 'list-ratings', { mealId: 'group' })).map((r) => r.$id), ['review']);
 });
 
+test('named groups saved before the Private option are visible to nonfollowers until marked private', async (t) => {
+  const { meals } = mockAppwrite(t);
+  const group = meals.find((meal) => meal.$id === 'group');
+  Object.assign(group, {
+    circle: 'Dinner', imageId: 'photo',
+    $createdAt: '2026-11-30T20:50:00Z', $updatedAt: '2026-11-30T21:46:00.000+00:00',
+    $permissions: ['read("user:bob")', 'update("user:bob")', 'delete("user:bob")', 'read("team:club")']
+  });
+  meals.find((meal) => meal.$id === 'private').$updatedAt = group.$updatedAt;
+  const profile = () => request('chris', 'list-meals', { profileId: 'bob', includeRatings: true });
+  const photo = () => {
+    const url = new URL('https://example.test/api/private-data?mealId=group&fileId=photo');
+    const request = new Request(url, { headers: { authorization: 'Bearer chris' } });
+    return GET({ request, url, platform: { env: { APPWRITE_API_KEY: 'test' } } });
+  };
+  const rows = await profile();
+  assert.deepEqual(rows.map((row) => row.$id), ['public', 'group']);
+  assert.deepEqual(rows[1].ratings.map((rating) => rating.$id), ['review']);
+  assert.equal((await photo()).status, 200);
+
+  // An older recipe can still be marked Private after the feature shipped.
+  await request('bob', 'update-meal', { mealId: 'group', data: { isPrivate: true } });
+  assert.deepEqual((await profile()).map((row) => row.$id), ['public']);
+  assert.equal((await photo()).status, 404);
+  await request('chris', 'list-ratings', { mealId: 'group' }, 403);
+});
+
 test('a follow and group access never expose private recipes on another profile', async (t) => {
   mockAppwrite(t);
   await request('alice', 'set-follow', { targetId: 'bob', following: true });
@@ -192,7 +223,10 @@ test('the development SDK also excludes private group recipes before loading rat
   const result = await client.listAppwriteMeals('alice', [{ id: 'club' }], 'bob');
   assert.deepEqual(result.map((meal) => meal.id), ['public']);
   assert.deepEqual(ratings, ['public']);
-  meals.find((meal) => meal.$id === 'group').circle = '';
+  meals.find((meal) => meal.$id === 'group').$updatedAt = '2026-11-30T21:46:00Z';
+  const legacy = await client.listAppwriteMeals('chris', [], 'bob');
+  assert.deepEqual(legacy.map((meal) => [meal.id, meal.isPrivate]), [['public', false], ['group', false]]);
+  Object.assign(meals.find((meal) => meal.$id === 'group'), { circle: '', $updatedAt: '2026-12-13T10:00:00Z' });
   const shared = await client.listAppwriteMeals('chris', [], 'bob');
   assert.deepEqual(shared.map((meal) => meal.id), ['public', 'group']);
 });

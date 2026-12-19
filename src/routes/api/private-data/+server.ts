@@ -17,6 +17,7 @@ const bucketId = import.meta.env.VITE_APPWRITE_STORAGE_BUCKET_ID as string | und
 type Row = {
   $id: string;
   $createdAt?: string;
+  $updatedAt?: string;
   $permissions?: string[];
   [key: string]: unknown;
 };
@@ -264,12 +265,12 @@ async function ownedCircle(apiKey: string, userId: string, circleId: string) {
 }
 
 function mealIsVisible(meal: MealRow, userId: string, circles: CircleRow[]) {
-  return meal.ownerId === userId || !mealAccess(meal.$permissions, meal.circle).isPrivate ||
+  return meal.ownerId === userId || !mealAccess(meal).isPrivate ||
     circles.some((circle) => mealBelongsToCircle(meal, circle));
 }
 
 async function canAccessMeal(apiKey: string, jwt: string, userId: string, meal: MealRow) {
-  if (meal.ownerId === userId || !mealAccess(meal.$permissions, meal.circle).isPrivate) return true;
+  if (meal.ownerId === userId || !mealAccess(meal).isPrivate) return true;
   return mealIsVisible(meal, userId, await getCirclesForUser(apiKey, jwt, userId));
 }
 
@@ -296,7 +297,7 @@ async function listVisibleMeals(apiKey: string, jwt: string, userId: string, pro
 async function resolveMealSharing(
   apiKey: string, jwt: string, userId: string, input: Record<string, unknown>, existing?: MealRow
 ) {
-  const prior = mealAccess(existing?.$permissions, existing?.circle);
+  const prior = mealAccess(existing);
   const isPrivate = typeof input.isPrivate === 'boolean' ? input.isPrivate : prior.isPrivate;
   if (!Array.isArray(input.groupIds) && input.circle === undefined && existing) {
     return { ...prior, isPrivate, circle: isPrivate ? existing.circle : '' };
@@ -544,7 +545,8 @@ async function handleOperation(
     if (typeof data?.name === 'string' && data.name !== circle.name && mealsTableId) {
       const meals = await listAllRows<MealRow>(apiKey, mealsTableId, [Query.equal('circle', circle.name)]);
       await Promise.all(meals.filter((meal) => mealBelongsToCircle(meal, circle)).map((meal) =>
-        updateRow(apiKey, mealsTableId!, meal.$id, { circle: data.name })
+        // Renaming a group advances $updatedAt. Keep public recipes in the current empty-circle format.
+        updateRow(apiKey, mealsTableId!, meal.$id, { circle: mealAccess(meal).isPrivate ? data.name : '' })
       ));
     }
     return updated;
@@ -705,7 +707,7 @@ async function handleOperation(
     if (existing.ownerId !== userId) throw Object.assign(new Error('You can only edit your own meals.'), { status: 403 });
     const data = args.data as Record<string, unknown>;
     const sharing = await resolveMealSharing(apiKey, jwt, userId, data, existing);
-    const before = mealAccess(existing.$permissions, existing.circle);
+    const before = mealAccess(existing);
     const permissions = mealPermissions(userId, sharing.groupIds, sharing.isPrivate);
     if (before.isPrivate !== sharing.isPrivate ||
       before.groupIds.length !== sharing.groupIds.length ||
@@ -758,7 +760,7 @@ async function handleOperation(
     if (!circle || circle.ownerId !== userId) throw Object.assign(new Error('Only the group admin can unassign its meals.'), { status: 403 });
     const meals = await listVisibleMeals(apiKey, jwt, userId);
     await Promise.all(meals.filter((meal) => mealBelongsToCircle(meal, circle)).map(async (meal) => {
-      const { groupIds, isPrivate } = mealAccess(meal.$permissions, meal.circle);
+      const { groupIds, isPrivate } = mealAccess(meal);
       const remaining = groupIds.filter((id) => id !== circle.$id);
       await restrictMealAssets(apiKey, meal);
       const legacyName = meal.circle === circle.name

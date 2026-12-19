@@ -386,7 +386,7 @@ export async function setFollowing(targetId: string, following: boolean) {
 }
 
 async function notifyAppwriteFollowersOfRecipe(meal: MealRow, ownerId: string) {
-  if (usePrivateServerData || mealAccess(meal.$permissions).isPrivate || !notificationsConfigured || !databaseId || !notificationsTableId) return;
+  if (usePrivateServerData || mealAccess(meal).isPrivate || !notificationsConfigured || !databaseId || !notificationsTableId) return;
   try {
     const followers: NotificationRow[] = [];
     while (true) {
@@ -639,7 +639,7 @@ function mapMeal(row: MealRow): Meal {
     recipe: row.recipe || '',
     note: row.note || '',
     circle: row.circle,
-    ...mealAccess(row.$permissions, row.circle),
+    ...mealAccess(row),
     addedBy: row.addedBy,
     ratings: [],
     accent: '#287344',
@@ -773,7 +773,7 @@ export async function updateAppwriteMeal(
   const existing = await tablesDB.getRow<MealRow>({ databaseId, tableId: mealsTableId, rowId: mealId });
   if (existing.ownerId !== ownerId) throw new Error('You can only edit your own meals.');
   const { groupIds, isPrivate, ...mealData } = data;
-  const previous = mealAccess(existing.$permissions, existing.circle);
+  const previous = mealAccess(existing);
   const permissions = sharingPermissions(ownerId, groupIds ?? previous.groupIds, isPrivate ?? previous.isPrivate);
   if (!imageFile && bucketId && existing.imageId && (groupIds !== undefined || isPrivate !== undefined)) {
     await storage.updateFile({ bucketId, fileId: existing.imageId, permissions });
